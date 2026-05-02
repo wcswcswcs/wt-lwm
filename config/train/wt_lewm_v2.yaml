@@ -1,0 +1,105 @@
+defaults:
+  - _self_
+  - data: pusht
+
+output_model_name: wt_lewm_v2_1_joint_adaptive
+subdir: ${hydra:job.id}
+
+num_workers: 6
+train_split: 0.9
+seed: 3072
+img_size: 224
+patch_size: 14
+encoder_scale: tiny
+dump_object: True
+
+trainer:
+  max_epochs: 10
+  devices: auto
+  accelerator: gpu
+  precision: bf16
+  gradient_clip_val: 1.0
+
+loader:
+  batch_size: 128
+  num_workers: ${num_workers}
+  persistent_workers: True
+  prefetch_factor: 3
+  pin_memory: True
+
+optimizer:
+  type: AdamW
+  lr: 5e-5
+  weight_decay: 1e-3
+
+wandb:
+  enabled: True
+  config:
+    entity: lewm
+    project: lewm
+    name: ${output_model_name}
+    id: ${subdir}
+    resume: allow
+    log_model: False
+
+wm:
+  type: wt_lewm_v2_1
+  history_size: 3
+  num_preds: 1
+  embed_dim: 192
+  slot_dim: 192
+  num_object_slots: 3
+  num_register_slots: 1
+  slot_attention_iters: 3
+  slot_init_scale: 0.02
+  slot_sample_init: False
+  slot_logit_scale_init: 1.0
+  gate_hidden_dim: 256
+  min_gate: 0.02
+  patch_projector_hidden_dim: 512
+  slot_mlp_hidden_dim: 512
+  slot_decoder_hidden_dim: 512
+  decoder_global_bias_scale: 0.1
+  slot_cost_weight: 0.03
+
+predictor:
+  depth: 4
+  heads: 8
+  mlp_dim: 1024
+  dim_head: 64
+  dropout: 0.1
+  emb_dropout: 0.0
+
+loss:
+  global_next:
+    weight: 1.0
+  slot_next:
+    weight: 0.05
+  slot_chamfer:
+    weight: 0.02
+  patch_current:
+    weight: 0.5
+  patch_next:
+    weight: 0.5
+  delta_patch:
+    weight: 0.2
+  adaptive:
+    count_weight: 0.001
+    dup_weight: 0.01
+    gate_next_weight: 0.01
+    dup_cos_rho: 0.5
+  patch_focal:
+    alpha_chg: 2.0
+    alpha_hard: 1.0
+    alpha_rarity: 1.0
+    gamma_chg: 1.0
+    gamma_hard: 1.0
+    gamma_rarity: 1.0
+    w_max: 5.0
+  sigreg:
+    global_weight: 0.09
+    slot_weight: 0.01
+    joint_weight: 0.002
+    kwargs:
+      knots: 17
+      num_proj: 1024

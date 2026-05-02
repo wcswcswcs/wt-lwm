@@ -86,6 +86,31 @@ def run(cfg: DictConfig):
 
     if policy != "random":
         model = swm.policy.AutoCostModel(cfg.policy)
+        wt_planning_cost = cfg.get("wt_planning_cost")
+        if wt_planning_cost is not None:
+            if "mode" in wt_planning_cost:
+                model.planning_cost_mode = wt_planning_cost.mode
+            if "global_weight" in wt_planning_cost:
+                model.planning_global_cost_weight = wt_planning_cost.global_weight
+            if "entity_weight" in wt_planning_cost:
+                model.planning_entity_cost_weight = wt_planning_cost.entity_weight
+            if "entity_token_idx" in wt_planning_cost:
+                model.planning_entity_token_idx = wt_planning_cost.entity_token_idx
+            if "entity_index" in wt_planning_cost:
+                model.planning_entity_token_idx = wt_planning_cost.entity_index
+            print(
+                "WT planning cost:",
+                {
+                    "mode": getattr(model, "planning_cost_mode", "global_entity"),
+                    "global_weight": getattr(model, "planning_global_cost_weight", 1.0),
+                    "entity_weight": getattr(
+                        model,
+                        "planning_entity_cost_weight",
+                        getattr(model, "entity_cost_weight", 1.0),
+                    ),
+                    "entity_token_idx": getattr(model, "planning_entity_token_idx", None),
+                },
+            )
         model = model.to("cuda")
         model = model.eval()
         model.requires_grad_(False)
