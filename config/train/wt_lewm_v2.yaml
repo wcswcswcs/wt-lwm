@@ -2,7 +2,7 @@ defaults:
   - _self_
   - data: pusht
 
-output_model_name: wt_lewm_v2_1_joint_adaptive
+output_model_name: wt_lewm_v2_2_concept_consistent
 subdir: ${hydra:job.id}
 
 num_workers: 6
@@ -18,7 +18,39 @@ trainer:
   devices: auto
   accelerator: gpu
   precision: bf16
-  gradient_clip_val: 1.0
+  gradient_clip_val: null
+  gradient_clip_algorithm: norm
+  log_every_n_steps: 50
+  enable_progress_bar: True
+
+console_log:
+  enabled: True
+  train_every_n_steps: 100
+  val_every_n_steps: 20
+  log_to_wandb: True
+
+grad_control:
+  enabled: True
+  max_norm: null
+  log_every_n_steps: 100
+  log_to_wandb: True
+
+nonfinite_monitor:
+  enabled: True
+  skip_update: True
+  fail_fast: False
+
+eval_visualization:
+  enabled: True
+  every_n_epochs: 1
+  max_batches: 1
+  max_samples: 1
+  log_to_wandb: True
+  include_sanity: False
+  save_dir: visualizations
+  wandb_step: null
+  run_only: False
+  ckpt_path: null
 
 loader:
   batch_size: 128
@@ -43,17 +75,21 @@ wandb:
     log_model: False
 
 wm:
-  type: wt_lewm_v2_1
+  type: wt_lewm_v2_2
   history_size: 3
   num_preds: 1
   embed_dim: 192
   slot_dim: 192
-  num_object_slots: 3
+  num_object_slots: 4
   num_register_slots: 1
   slot_attention_iters: 3
   slot_init_scale: 0.02
   slot_sample_init: False
   slot_logit_scale_init: 1.0
+  slot_hard_gate: False
+  slot_id_strength: 0.5
+  decoder_slot_id_strength: 0.5
+  predictor_slot_id_strength: 0.5
   gate_hidden_dim: 256
   min_gate: 0.02
   patch_projector_hidden_dim: 512
@@ -61,6 +97,8 @@ wm:
   slot_decoder_hidden_dim: 512
   decoder_global_bias_scale: 0.1
   slot_cost_weight: 0.03
+  planning_slot_cost_mode: same_index
+  planning_cost_mode: global_slot
 
 predictor:
   depth: 4
@@ -74,20 +112,24 @@ loss:
   global_next:
     weight: 1.0
   slot_next:
-    weight: 0.05
+    weight: 0.1
   slot_chamfer:
-    weight: 0.02
+    weight: 0.0
   patch_current:
-    weight: 0.5
+    weight: 0.3
   patch_next:
-    weight: 0.5
+    weight: 0.3
   delta_patch:
-    weight: 0.2
+    weight: 0.0
   adaptive:
-    count_weight: 0.001
-    dup_weight: 0.01
-    gate_next_weight: 0.01
+    count_weight: 0.0
+    dup_weight: 0.0
+    gate_next_weight: 0.0
     dup_cos_rho: 0.5
+  slot_budget:
+    weight: 0.001
+    k_min: 2
+    k_max: 3
   patch_focal:
     alpha_chg: 2.0
     alpha_hard: 1.0
@@ -97,9 +139,15 @@ loss:
     gamma_rarity: 1.0
     w_max: 5.0
   sigreg:
-    global_weight: 0.09
-    slot_weight: 0.01
-    joint_weight: 0.002
+    global_weight: 0.001
+    slot_weight: 0.00003
+    patch_target_weight: 0.00003
+    patch_recon_weight: 0.0
+    patch_stat_weight: 0.0
+    patch_num_patches: 16
+    slot_active_threshold: 0.2
+    slot_min_active_samples: 32
+    joint_weight: 0.0
     kwargs:
       knots: 17
-      num_proj: 1024
+      num_proj: 512

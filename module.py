@@ -1,4 +1,8 @@
 import math
+import sys
+from contextlib import nullcontext
+from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 from torch import nn
@@ -28,14 +32,32 @@ class SIGReg(torch.nn.Module):
         """
         proj: (T, B, D)
         """
+        compute_dtype = proj.dtype if proj.is_cuda and proj.is_floating_point() else torch.float32
+        if compute_dtype == torch.float64:
+            compute_dtype = torch.float32
+        eps = torch.finfo(compute_dtype).eps
+        proj = torch.nan_to_num(
+            proj.to(dtype=compute_dtype),
+            nan=0.0,
+            posinf=1e4,
+            neginf=-1e4,
+        ).clamp(-1e4, 1e4)
+        t = self.t.to(device=proj.device, dtype=compute_dtype)
+        phi = self.phi.to(device=proj.device, dtype=compute_dtype)
+        weights = self.weights.to(device=proj.device, dtype=compute_dtype)
         # sample random projections
-        A = torch.randn(proj.size(-1), self.num_proj, device=proj.device)
-        A = A.div_(A.norm(p=2, dim=0))
+        A = torch.randn(
+            proj.size(-1),
+            self.num_proj,
+            device=proj.device,
+            dtype=compute_dtype,
+        )
+        A = A.div_(A.norm(p=2, dim=0).clamp_min(eps))
         # compute the epps-pulley statistic
-        x_t = (proj @ A).unsqueeze(-1) * self.t
-        err = (x_t.cos().mean(-3) - self.phi).square() + x_t.sin().mean(-3).square()
-        statistic = (err @ self.weights) * proj.size(-2)
-        return statistic.mean() # average over projections and time
+        x_t = (proj @ A).unsqueeze(-1) * t
+        err = (x_t.cos().mean(-3) - phi).square() + x_t.sin().mean(-3).square()
+        statistic = (err @ weights) * proj.size(-2)
+        return torch.nan_to_num(statistic.mean(), nan=0.0, posinf=1e4, neginf=1e4) # average over projections and time
     
 class FeedForward(nn.Module):
     """FeedForward network used in Transformers"""
@@ -243,6 +265,404 @@ class MLP(nn.Module):
         return self.net(x)
 
 
+class FeatureAdaptor(nn.Module):
+    """Map frozen visual features into the trainable world-model latent space."""
+
+    def __init__(self, input_dim, output_dim, hidden_dim=512):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.LayerNorm(input_dim),
+            nn.Linear(input_dim, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, output_dim),
+            nn.LayerNorm(output_dim),
+        )
+
+    def forward(self, x):
+        return self.net(x)
+
+
+class NonCausalSelfAttention(nn.Module):
+    """Self-attention for unordered image/adaptor tokens."""
+
+    def __init__(self, dim, heads=6, dim_head=32, dropout=0.0):
+        super().__init__()
+        inner_dim = heads * dim_head
+        self.heads = int(heads)
+        self.dim_head = int(dim_head)
+        self.norm = nn.LayerNorm(dim)
+        self.to_qkv = nn.Linear(dim, inner_dim * 3, bias=False)
+        self.to_out = nn.Sequential(
+            nn.Linear(inner_dim, dim),
+            nn.Dropout(dropout),
+        )
+        self.dropout = float(dropout)
+
+    def forward(self, x):
+        x = self.norm(x)
+        qkv = self.to_qkv(x).chunk(3, dim=-1)
+        q, k, v = (
+            rearrange(t, "b n (h d) -> b h n d", h=self.heads)
+            for t in qkv
+        )
+        drop = self.dropout if self.training else 0.0
+        out = F.scaled_dot_product_attention(q, k, v, dropout_p=drop, is_causal=False)
+        out = rearrange(out, "b h n d -> b n (h d)")
+        return self.to_out(out)
+
+
+class NonCausalTransformerBlock(nn.Module):
+    """Non-causal transformer block for visual token adaptation."""
+
+    def __init__(self, dim, heads=6, dim_head=32, mlp_dim=None, dropout=0.0):
+        super().__init__()
+        mlp_dim = mlp_dim or dim * 4
+        self.attn = NonCausalSelfAttention(
+            dim=dim,
+            heads=heads,
+            dim_head=dim_head,
+            dropout=dropout,
+        )
+        self.mlp = nn.Sequential(
+            nn.LayerNorm(dim),
+            nn.Linear(dim, mlp_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(mlp_dim, dim),
+            nn.Dropout(dropout),
+        )
+
+    def forward(self, x):
+        x = x + self.attn(x)
+        x = x + self.mlp(x)
+        return x
+
+
+class ConceptQueryTransformerAdaptor(nn.Module):
+    """Adapt EUPE cls/patch tokens with global, concept-query, and patch interaction."""
+
+    def __init__(
+        self,
+        *,
+        input_dim,
+        world_dim=192,
+        num_concept_tokens,
+        num_patches=None,
+        depth=6,
+        heads=6,
+        dim_head=32,
+        mlp_ratio=4.0,
+        dropout=0.0,
+        emb_dropout=0.0,
+        residual_scale_init=0.1,
+        concept_init_scale=1.0,
+        use_concept_queries=True,
+    ):
+        super().__init__()
+        self.input_dim = int(input_dim)
+        self.world_dim = int(world_dim)
+        self.num_concept_tokens = int(num_concept_tokens)
+        self.num_patches = None if num_patches is None else int(num_patches)
+        if self.num_concept_tokens <= 0:
+            raise ValueError("Concept adaptor requires at least one concept token.")
+        if not use_concept_queries:
+            raise ValueError("WT-LeWM v2.3 currently requires concept query tokens.")
+
+        self.cls_proj = nn.Sequential(
+            nn.LayerNorm(self.input_dim),
+            nn.Linear(self.input_dim, self.world_dim),
+            nn.LayerNorm(self.world_dim),
+        )
+        self.patch_proj = nn.Sequential(
+            nn.LayerNorm(self.input_dim),
+            nn.Linear(self.input_dim, self.world_dim),
+            nn.LayerNorm(self.world_dim),
+        )
+        concept_tokens = torch.empty(self.num_concept_tokens, self.world_dim)
+        nn.init.orthogonal_(concept_tokens)
+        self.concept_tokens = nn.Parameter(
+            concept_tokens.mul(float(concept_init_scale)).unsqueeze(0)
+        )
+        self.global_token_bias = nn.Parameter(torch.zeros(1, 1, self.world_dim))
+        if self.num_patches is None:
+            self.patch_pos_embedding = None
+        else:
+            self.patch_pos_embedding = nn.Parameter(
+                torch.randn(1, self.num_patches, self.world_dim) * 0.02
+            )
+        mlp_dim = int(round(self.world_dim * float(mlp_ratio)))
+        self.blocks = nn.ModuleList(
+            [
+                NonCausalTransformerBlock(
+                    dim=self.world_dim,
+                    heads=heads,
+                    dim_head=dim_head,
+                    mlp_dim=mlp_dim,
+                    dropout=dropout,
+                )
+                for _ in range(int(depth))
+            ]
+        )
+        self.out_norm = nn.LayerNorm(self.world_dim)
+        self.emb_dropout = nn.Dropout(float(emb_dropout))
+        self.res_scale = nn.Parameter(torch.tensor(float(residual_scale_init)))
+
+    def forward(self, raw_cls, raw_patches):
+        """
+        raw_cls: (B, D_e)
+        raw_patches: (B, N, D_e)
+        returns global_init, patch_features, concept_seeds, diagnostics
+        """
+        if raw_cls.ndim != 2 or raw_patches.ndim != 3:
+            raise ValueError(
+                "Concept adaptor expects raw_cls=(B,D) and raw_patches=(B,N,D), "
+                f"got {tuple(raw_cls.shape)} and {tuple(raw_patches.shape)}."
+            )
+        B, N = raw_patches.shape[:2]
+        if self.num_patches is not None and N != self.num_patches:
+            raise ValueError(f"Expected {self.num_patches} EUPE patches, got {N}.")
+
+        global0 = self.cls_proj(raw_cls)[:, None, :] + self.global_token_bias
+        patches0 = self.patch_proj(raw_patches)
+        if self.patch_pos_embedding is not None:
+            patches0 = patches0 + self.patch_pos_embedding[:, :N].to(
+                device=patches0.device,
+                dtype=patches0.dtype,
+            )
+        concepts0 = self.concept_tokens.expand(B, -1, -1).to(
+            device=patches0.device,
+            dtype=patches0.dtype,
+        )
+        tokens0 = torch.cat([global0, concepts0, patches0], dim=1)
+        x = self.emb_dropout(tokens0)
+        for block in self.blocks:
+            x = block(x)
+        delta = self.out_norm(x)
+        res_scale = self.res_scale.tanh().to(dtype=tokens0.dtype)
+        tokens = tokens0 + res_scale * delta
+
+        global_init = tokens[:, 0]
+        concept_seeds = tokens[:, 1 : 1 + self.num_concept_tokens]
+        patch_features = tokens[:, 1 + self.num_concept_tokens :]
+        diagnostics = {
+            "adaptor_res_scale_metric": res_scale.detach().float(),
+            "adaptor_output_norm_mean_metric": tokens.detach().float().norm(dim=-1).mean(),
+            "adaptor_output_norm_std_metric": tokens.detach().float().norm(dim=-1).std(),
+            "patch_feature_drift_metric": (
+                patch_features.detach().float() - patches0.detach().float()
+            ).pow(2).mean(),
+            "raw_eupe_to_adapted_cosine_metric": F.cosine_similarity(
+                patch_features.detach().float(),
+                patches0.detach().float(),
+                dim=-1,
+            ).mean(),
+        }
+        return global_init, patch_features, concept_seeds, diagnostics
+
+
+class LoRAQKVLinear(nn.Module):
+    """LoRA adapter for a combined qkv projection, targeting q and/or v slices."""
+
+    def __init__(self, base, rank=4, alpha=8.0, dropout=0.0, targets=("q", "v")):
+        super().__init__()
+        if base.out_features % 3 != 0:
+            raise ValueError(f"Expected combined qkv out_features divisible by 3, got {base.out_features}.")
+        self.base = base
+        self.in_features = base.in_features
+        self.out_features = base.out_features
+        self.qkv_dim = base.out_features // 3
+        self.rank = int(rank)
+        if self.rank <= 0:
+            raise ValueError(f"LoRA rank must be positive, got {rank}.")
+        self.scaling = float(alpha) / float(self.rank)
+        self.targets = set(targets)
+        self.dropout = nn.Dropout(float(dropout))
+        self.active = False
+
+        for param in self.base.parameters():
+            param.requires_grad_(False)
+
+        if "q" in self.targets:
+            self.q_A = nn.Parameter(torch.empty(self.rank, self.in_features))
+            self.q_B = nn.Parameter(torch.zeros(self.qkv_dim, self.rank))
+        else:
+            self.register_parameter("q_A", None)
+            self.register_parameter("q_B", None)
+        if "v" in self.targets:
+            self.v_A = nn.Parameter(torch.empty(self.rank, self.in_features))
+            self.v_B = nn.Parameter(torch.zeros(self.qkv_dim, self.rank))
+        else:
+            self.register_parameter("v_A", None)
+            self.register_parameter("v_B", None)
+        self.reset_parameters()
+
+    @property
+    def weight(self):
+        return self.base.weight
+
+    @property
+    def bias(self):
+        return self.base.bias
+
+    def reset_parameters(self):
+        if self.q_A is not None:
+            nn.init.kaiming_uniform_(self.q_A, a=math.sqrt(5))
+            nn.init.zeros_(self.q_B)
+        if self.v_A is not None:
+            nn.init.kaiming_uniform_(self.v_A, a=math.sqrt(5))
+            nn.init.zeros_(self.v_B)
+
+    def set_active(self, active: bool):
+        self.active = bool(active)
+
+    def _lora_delta(self, x, A, B):
+        x = self.dropout(x)
+        A = A.to(device=x.device, dtype=x.dtype)
+        B = B.to(device=x.device, dtype=x.dtype)
+        return F.linear(F.linear(x, A), B) * self.scaling
+
+    def forward(self, x):
+        out = self.base(x)
+        if not self.active:
+            return out
+
+        deltas = []
+        if self.q_A is not None:
+            deltas.append(self._lora_delta(x, self.q_A, self.q_B))
+        else:
+            deltas.append(torch.zeros(*out.shape[:-1], self.qkv_dim, device=out.device, dtype=out.dtype))
+        deltas.append(torch.zeros(*out.shape[:-1], self.qkv_dim, device=out.device, dtype=out.dtype))
+        if self.v_A is not None:
+            deltas.append(self._lora_delta(x, self.v_A, self.v_B))
+        else:
+            deltas.append(torch.zeros(*out.shape[:-1], self.qkv_dim, device=out.device, dtype=out.dtype))
+        return out + torch.cat(deltas, dim=-1)
+
+
+class EUPEViTWrapper(nn.Module):
+    """EUPE ViT wrapper with a HuggingFace-ViT-like last_hidden_state output."""
+
+    def __init__(
+        self,
+        repo_dir="third_party/EUPE",
+        backbone="eupe_vitt16",
+        pretrained=True,
+        weights="LVD1689M",
+        freeze=True,
+        check_hash=False,
+        lora_enabled=False,
+        lora_rank=4,
+        lora_alpha=8.0,
+        lora_dropout=0.0,
+        lora_layers="last_4",
+        lora_targets=("q", "v"),
+    ):
+        super().__init__()
+        repo_path = Path(repo_dir).expanduser().resolve()
+        if not repo_path.exists():
+            raise FileNotFoundError(f"EUPE repo_dir does not exist: {repo_path}")
+        if str(repo_path) not in sys.path:
+            sys.path.insert(0, str(repo_path))
+
+        from eupe.hub import backbones as eupe_backbones
+
+        if not hasattr(eupe_backbones, backbone):
+            raise ValueError(f"Unknown EUPE backbone={backbone}")
+        weights_arg = weights
+        if isinstance(weights, str):
+            key = weights.upper()
+            if hasattr(eupe_backbones.Weights, key):
+                weights_arg = getattr(eupe_backbones.Weights, key)
+        factory = getattr(eupe_backbones, backbone)
+        self.eupe = factory(
+            pretrained=bool(pretrained),
+            weights=weights_arg,
+            check_hash=bool(check_hash),
+        )
+        hidden_size = int(getattr(self.eupe, "embed_dim", getattr(self.eupe, "num_features", 0)))
+        if hidden_size <= 0:
+            raise ValueError("Could not infer EUPE hidden size.")
+        self.config = SimpleNamespace(hidden_size=hidden_size)
+        self.freeze = bool(freeze)
+        for param in self.eupe.parameters():
+            param.requires_grad_(not self.freeze)
+        self.lora_modules = nn.ModuleList()
+        if lora_enabled:
+            self._install_lora(
+                layers=lora_layers,
+                rank=lora_rank,
+                alpha=lora_alpha,
+                dropout=lora_dropout,
+                targets=lora_targets,
+            )
+        self.set_lora_active(False)
+        if self.freeze:
+            self.eupe.eval()
+
+    def _parse_lora_layers(self, layers):
+        total = len(getattr(self.eupe, "blocks", []))
+        if total <= 0:
+            raise ValueError("EUPE model does not expose transformer blocks for LoRA.")
+        if layers in {None, "none"}:
+            return []
+        if layers == "all":
+            return list(range(total))
+        if isinstance(layers, str) and layers.startswith("last_"):
+            n = int(layers.split("_", 1)[1])
+            return list(range(max(0, total - n), total))
+        if isinstance(layers, int):
+            return list(range(max(0, total - int(layers)), total))
+        return [int(layer) for layer in layers]
+
+    def _install_lora(self, *, layers, rank, alpha, dropout, targets):
+        target_layers = set(self._parse_lora_layers(layers))
+        for idx, block in enumerate(self.eupe.blocks):
+            if idx not in target_layers:
+                continue
+            base_qkv = block.attn.qkv
+            wrapped = LoRAQKVLinear(
+                base_qkv,
+                rank=rank,
+                alpha=alpha,
+                dropout=dropout,
+                targets=tuple(targets),
+            )
+            block.attn.qkv = wrapped
+            self.lora_modules.append(wrapped)
+        if len(self.lora_modules) == 0:
+            raise ValueError(f"LoRA enabled but no layers matched layers={layers}.")
+
+    def set_lora_active(self, active: bool):
+        active = bool(active)
+        for module in self.lora_modules:
+            module.set_active(active)
+        self.lora_active = active and len(self.lora_modules) > 0
+
+    def lora_parameter_count(self):
+        return sum(
+            p.numel()
+            for module in self.lora_modules
+            for name, p in module.named_parameters()
+            if not name.startswith("base.")
+        )
+
+    def train(self, mode=True):
+        super().train(mode)
+        if self.freeze:
+            self.eupe.eval()
+        return self
+
+    def forward(self, x, interpolate_pos_encoding=True):
+        del interpolate_pos_encoding
+        context = torch.no_grad() if self.freeze and not self.lora_active else nullcontext()
+        with context:
+            out = self.eupe.forward_features(x)
+            cls = out["x_norm_clstoken"]
+            patches = out["x_norm_patchtokens"]
+            hidden = torch.cat([cls[:, None], patches], dim=1)
+        return SimpleNamespace(last_hidden_state=hidden)
+
+
 def entity_set_chamfer(pred, target):
     """
     Symmetric set distance for entity tokens.
@@ -392,33 +812,75 @@ class TemporalSlotTokenizer(nn.Module):
 class AdaptiveTemporalSlotTokenizer(TemporalSlotTokenizer):
     """Temporal Slot Attention with learned active gates for object slots."""
 
-    def __init__(self, *args, gate_hidden_dim=None, min_gate=0.02, **kwargs):
+    def __init__(
+        self,
+        *args,
+        gate_hidden_dim=None,
+        min_gate=0.02,
+        slot_id_embedding=None,
+        slot_id_strength=0.0,
+        external_init_mix=0.5,
+        hard_gate=False,
+        **kwargs,
+    ):
         super().__init__(*args, **kwargs)
         gate_hidden_dim = gate_hidden_dim or self.slot_dim
-        self.min_gate = min_gate
+        if not 0.0 <= float(min_gate) < 0.5:
+            raise ValueError(f"min_gate must be in [0, 0.5), got {min_gate}.")
+        self.min_gate = float(min_gate)
+        self.hard_gate = bool(hard_gate)
+        self.slot_id_strength = float(slot_id_strength)
+        self.external_init_mix = float(external_init_mix)
+        if not 0.0 <= self.external_init_mix <= 1.0:
+            raise ValueError(
+                f"external_init_mix must be in [0, 1], got {external_init_mix}."
+            )
+        if slot_id_embedding is None:
+            self.slot_id_embedding = nn.Parameter(
+                torch.randn(1, self.num_slots, self.slot_dim) * 0.02
+            )
+        else:
+            self.slot_id_embedding = slot_id_embedding
         self.gate_mlp = nn.Sequential(
-            nn.LayerNorm(self.slot_dim + 2),
-            nn.Linear(self.slot_dim + 2, gate_hidden_dim),
+            nn.LayerNorm(2 * self.slot_dim + 2),
+            nn.Linear(2 * self.slot_dim + 2, gate_hidden_dim),
             nn.GELU(),
             nn.Linear(gate_hidden_dim, 1),
         )
         nn.init.constant_(self.gate_mlp[-1].bias, 0.5)
 
+    def _slot_id(self, batch_size, device, dtype):
+        return self.slot_id_embedding.expand(batch_size, -1, -1).to(device=device, dtype=dtype)
+
+    def _initial_slots(self, batch_size, device, dtype):
+        slots = super()._initial_slots(batch_size, device, dtype)
+        if self.slot_id_strength == 0.0:
+            return slots
+        return slots + self.slot_id_strength * self._slot_id(batch_size, device, dtype)
+
     def _straight_through_gate(self, prob):
-        if not self.training:
+        if not self.hard_gate:
             return prob
         hard = (prob >= 0.5).to(prob.dtype)
+        if not self.training:
+            return hard
         return hard.detach() - prob.detach() + prob
 
     def _gate_from_slots(self, slots, assignment):
+        slot_id = self._slot_id(slots.size(0), slots.device, slots.dtype)
         object_slots = slots[:, : self.num_object_slots]
+        object_id = slot_id[:, : self.num_object_slots]
         object_assignment = assignment[:, :, : self.num_object_slots]
         occupancy = object_assignment.mean(dim=1)
         assignment_safe = object_assignment.clamp_min(self.eps)
         entropy = -(assignment_safe * assignment_safe.log()).sum(dim=1)
-        gate_input = torch.cat([object_slots, occupancy[..., None], entropy[..., None]], dim=-1)
+        gate_input = torch.cat(
+            [object_slots, object_id, occupancy[..., None], entropy[..., None]],
+            dim=-1,
+        )
         gate_logits = self.gate_mlp(gate_input).squeeze(-1)
-        gate_prob = torch.sigmoid(gate_logits).clamp(self.min_gate, 1.0 - self.min_gate)
+        gate_raw = torch.sigmoid(gate_logits)
+        gate_prob = self.min_gate + (1.0 - 2.0 * self.min_gate) * gate_raw
         gate_hard = self._straight_through_gate(gate_prob)
         return gate_prob, gate_hard, gate_logits
 
@@ -436,7 +898,12 @@ class AdaptiveTemporalSlotTokenizer(TemporalSlotTokenizer):
         assignment = None
         for _ in range(self.iters):
             slots_prev = slots
-            q = self.to_q(self.norm_slots(slots))
+            q_input = slots
+            if self.slot_id_strength != 0.0:
+                q_input = q_input + self.slot_id_strength * self._slot_id(
+                    slots.size(0), slots.device, slots.dtype
+                )
+            q = self.to_q(self.norm_slots(q_input))
             logits = torch.einsum("bkd,bnd->bkn", q, k) * scale
             if slot_mask is not None:
                 logits = logits + slot_mask.clamp_min(self.eps).log().unsqueeze(-1)
@@ -444,18 +911,51 @@ class AdaptiveTemporalSlotTokenizer(TemporalSlotTokenizer):
             attn_norm = attn / attn.sum(dim=-1, keepdim=True).clamp_min(self.eps)
             updates = torch.einsum("bkn,bnd->bkd", attn_norm, v)
 
-            slots = self.gru(
+            updated_slots = self.gru(
                 updates.reshape(-1, self.slot_dim),
                 slots_prev.reshape(-1, self.slot_dim),
             ).reshape_as(slots_prev)
-            slots = slots + self.mlp(self.norm_mlp(slots))
+            updated_slots = updated_slots + self.mlp(self.norm_mlp(updated_slots))
+            if slot_mask is not None:
+                slot_mask_f = slot_mask[..., None].to(device=slots_prev.device, dtype=slots_prev.dtype)
+                slots = slot_mask_f * updated_slots + (1.0 - slot_mask_f) * slots_prev
+            else:
+                slots = updated_slots
             assignment = attn.transpose(1, 2)
 
         return slots, assignment
 
-    def forward(self, patches):
+    def _external_slots(self, init_slots, prev_slots, frame_idx):
+        if init_slots is None:
+            return prev_slots
+        if init_slots.ndim == 4:
+            frame_init = init_slots[:, frame_idx]
+        elif init_slots.ndim == 3:
+            frame_init = init_slots
+        else:
+            raise ValueError(
+                "init_slots must have shape (B,T,K,D) or (B,K,D), "
+                f"got {tuple(init_slots.shape)}."
+            )
+        if frame_init.shape != prev_slots.shape:
+            raise ValueError(
+                f"init_slots frame shape {tuple(frame_init.shape)} does not match "
+                f"slot shape {tuple(prev_slots.shape)}."
+            )
+        frame_init = frame_init.to(device=prev_slots.device, dtype=prev_slots.dtype)
+        if self.slot_id_strength != 0.0:
+            frame_init = frame_init + self.slot_id_strength * self._slot_id(
+                prev_slots.size(0), prev_slots.device, prev_slots.dtype
+            )
+        if frame_idx == 0:
+            return frame_init
+        beta = self.external_init_mix
+        return beta * prev_slots + (1.0 - beta) * frame_init
+
+    def forward(self, patches, init_slots=None):
         """
         patches: (B, T, N, D)
+        init_slots: optional image-conditioned concept seeds, (B, T, K, D) or (B, K, D)
         returns slots, assignment, object gate probability, straight-through gate, gate logits
         """
         B, T = patches.shape[:2]
@@ -466,6 +966,7 @@ class AdaptiveTemporalSlotTokenizer(TemporalSlotTokenizer):
         all_gate_hard = []
         all_gate_logits = []
         for t in range(T):
+            slots = self._external_slots(init_slots, slots, t)
             coarse_slots, coarse_assignment = self._refine_frame(patches[:, t], slots)
             gate_prob, gate_hard, gate_logits = self._gate_from_slots(
                 coarse_slots, coarse_assignment
@@ -540,13 +1041,17 @@ class SlotConditionedPatchDecoder(nn.Module):
         num_patches,
         hidden_dim=None,
         global_bias_scale=0.1,
+        slot_id_embedding=None,
+        slot_id_strength=0.0,
         eps=1e-6,
     ):
         super().__init__()
         hidden_dim = hidden_dim or max(slot_dim, output_dim)
         self.num_patches = num_patches
         self.global_bias_scale = global_bias_scale
+        self.slot_id_strength = float(slot_id_strength)
         self.eps = eps
+        object.__setattr__(self, "_slot_id_embedding_ref", slot_id_embedding)
         self.pos_embedding = nn.Parameter(torch.randn(1, 1, num_patches, 1, slot_dim) * 0.02)
         self.global_bias = nn.Sequential(
             nn.LayerNorm(global_dim),
@@ -570,6 +1075,10 @@ class SlotConditionedPatchDecoder(nn.Module):
         B, T, K, _ = slots.shape
         bias = self.global_bias(global_token)[:, :, None, None, :] * self.global_bias_scale
         x = slots[:, :, None, :, :] + self.pos_embedding[:, :, : self.num_patches] + bias
+        slot_id_embedding = getattr(self, "_slot_id_embedding_ref", None)
+        if slot_id_embedding is not None and self.slot_id_strength != 0.0:
+            slot_id = slot_id_embedding[:, :K].to(device=slots.device, dtype=slots.dtype)
+            x = x + self.slot_id_strength * slot_id[:, None, None, :, :]
         decoded = self.decoder(x)
         feat, delta, mask_logits = (
             decoded[..., : decoded.size(-1) // 2],
@@ -611,12 +1120,21 @@ class FactorizedSlotPredictor(nn.Module):
         dim_head=64,
         dropout=0.0,
         emb_dropout=0.0,
+        slot_id_embedding=None,
+        slot_id_strength=0.0,
     ):
         super().__init__()
         self.num_slots = num_slots
+        object.__setattr__(self, "_slot_id_embedding_ref", slot_id_embedding)
+        self.slot_id_strength = float(slot_id_strength)
         output_dim = output_dim or input_dim
         self.time_pos_embedding = nn.Parameter(torch.randn(1, num_frames, 1, input_dim) * 0.02)
-        self.slot_pos_embedding = nn.Parameter(torch.randn(1, 1, num_slots, input_dim) * 0.02)
+        if slot_id_embedding is None:
+            self.slot_pos_embedding = nn.Parameter(torch.randn(1, 1, num_slots, input_dim) * 0.02)
+            self.global_id_embedding = None
+        else:
+            self.slot_pos_embedding = None
+            self.global_id_embedding = nn.Parameter(torch.randn(1, 1, input_dim) * 0.02)
         self.dropout = nn.Dropout(emb_dropout)
         self.set_mixer = nn.Sequential(
             nn.LayerNorm(input_dim * 2),
@@ -646,7 +1164,20 @@ class FactorizedSlotPredictor(nn.Module):
         if K != self.num_slots:
             raise ValueError(f"Expected {self.num_slots} slots, got {K}.")
 
-        x = x + self.time_pos_embedding[:, :T] + self.slot_pos_embedding
+        x = x + self.time_pos_embedding[:, :T]
+        slot_id_embedding = getattr(self, "_slot_id_embedding_ref", None)
+        if slot_id_embedding is None:
+            x = x + self.slot_pos_embedding
+        else:
+            if K != slot_id_embedding.size(1) + 1:
+                raise ValueError(
+                    "Shared slot_id_embedding predictor expects global token plus "
+                    f"{slot_id_embedding.size(1)} slots, got {K} tokens."
+                )
+            slot_id = slot_id_embedding.to(device=x.device, dtype=x.dtype)
+            global_id = self.global_id_embedding.to(device=x.device, dtype=x.dtype)
+            token_id = torch.cat([global_id, slot_id], dim=1)[:, None]
+            x = x + self.slot_id_strength * token_id
         x = self.dropout(x)
         frame_context = x.mean(dim=2, keepdim=True).expand_as(x)
         x = x + self.set_mixer(torch.cat([x, frame_context], dim=-1))

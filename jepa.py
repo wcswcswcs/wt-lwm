@@ -574,6 +574,7 @@ class JointAdaptiveWTJEPA(nn.Module):
         slot_decoder,
         projector=None,
         patch_projector=None,
+        adaptor=None,
         num_object_slots=3,
         num_register_slots=1,
         slot_cost_weight=0.03,
@@ -586,9 +587,18 @@ class JointAdaptiveWTJEPA(nn.Module):
         self.slot_decoder = slot_decoder
         self.projector = projector or nn.Identity()
         self.patch_projector = patch_projector or nn.Identity()
+        self.adaptor = adaptor
         self.num_object_slots = num_object_slots
         self.num_register_slots = num_register_slots
         self.slot_cost_weight = slot_cost_weight
+        self.decode_current = True
+        object.__setattr__(
+            self,
+            "_slot_id_embedding_ref",
+            getattr(slot_tokenizer, "slot_id_embedding", None),
+        )
+        self.gate_id_strength = getattr(slot_tokenizer, "slot_id_strength", 0.0)
+        self.min_gate = float(getattr(slot_tokenizer, "min_gate", 0.02))
         embed_dim = getattr(self.projector.net[-1], "out_features", None) if hasattr(self.projector, "net") else None
         slot_dim = slot_tokenizer.slot_dim
         global_dim = embed_dim or slot_dim
@@ -599,8 +609,8 @@ class JointAdaptiveWTJEPA(nn.Module):
             nn.Linear(global_dim, global_dim),
         )
         self.gate_predictor = nn.Sequential(
-            nn.LayerNorm(slot_dim),
-            nn.Linear(slot_dim, slot_dim),
+            nn.LayerNorm(2 * slot_dim),
+            nn.Linear(2 * slot_dim, slot_dim),
             nn.GELU(),
             nn.Linear(slot_dim, 1),
         )
@@ -631,18 +641,55 @@ class JointAdaptiveWTJEPA(nn.Module):
 
         output = self.encoder(pixels_flat, interpolate_pos_encoding=True)
         hidden = output.last_hidden_state
-        cls_emb = self.projector(hidden[:, 0])
-        cls_emb = rearrange(cls_emb, "(b t) d -> b t d", b=b, t=t)
+        concept_seeds = None
+        if self.adaptor is None:
+            cls_emb = self.projector(hidden[:, 0])
+            cls_emb = rearrange(cls_emb, "(b t) d -> b t d", b=b, t=t)
 
-        patches = hidden[:, 1:]
-        patches = self.patch_projector(rearrange(patches, "bt n d -> (bt n) d"))
-        patches = rearrange(patches, "(b t n) d -> b t n d", b=b, t=t, n=hidden.size(1) - 1)
+            patches = hidden[:, 1:]
+            patches = self.patch_projector(rearrange(patches, "bt n d -> (bt n) d"))
+            patches = rearrange(patches, "(b t n) d -> b t n d", b=b, t=t, n=hidden.size(1) - 1)
+            adaptor_metrics = {}
+        else:
+            global_flat, patches_flat, concept_flat, adaptor_metrics = self.adaptor(
+                hidden[:, 0],
+                hidden[:, 1:],
+            )
+            cls_emb = rearrange(global_flat, "(b t) d -> b t d", b=b, t=t)
+            patches = rearrange(
+                patches_flat,
+                "(b t) n d -> b t n d",
+                b=b,
+                t=t,
+            )
+            concept_seeds = rearrange(
+                concept_flat,
+                "(b t) k d -> b t k d",
+                b=b,
+                t=t,
+            )
 
-        slots, assignment, gate_prob, gate_hard, gate_logits = self.slot_tokenizer(patches)
+        slots, assignment, gate_prob, gate_hard, gate_logits = self.slot_tokenizer(
+            patches,
+            init_slots=concept_seeds,
+        )
         global_emb = self._fuse_global(cls_emb, slots, gate_hard)
-        recon, delta_recon, recon_masks = self.slot_decoder(global_emb, slots, gate_hard)
 
         info["patch_features"] = patches
+        if concept_seeds is not None:
+            info["concept_seeds"] = concept_seeds
+            seed = concept_seeds.float()
+            seed_norm = seed.norm(dim=-1)
+            seed_unit = F.normalize(seed, dim=-1)
+            seed_cos = torch.einsum("btkd,btld->btkl", seed_unit, seed_unit)
+            k_total = seed_cos.size(-1)
+            offdiag = ~torch.eye(k_total, device=seed_cos.device, dtype=torch.bool)
+            seed_cos_offdiag = seed_cos[..., offdiag]
+            info["concept_seed_norm_mean_metric"] = seed_norm.mean()
+            info["concept_seed_norm_std_metric"] = seed_norm.std()
+            info["concept_seed_cosine_offdiag_mean_metric"] = seed_cos_offdiag.mean()
+            info["concept_seed_cosine_offdiag_max_metric"] = seed_cos_offdiag.max()
+            info.update(adaptor_metrics)
         info["global_emb"] = global_emb
         info["slot_emb"] = slots
         info["object_slot_emb"] = slots[:, :, : self.num_object_slots]
@@ -651,9 +698,16 @@ class JointAdaptiveWTJEPA(nn.Module):
         info["active_gate_prob"] = gate_prob
         info["active_gate_logits"] = gate_logits
         info["assignment"] = assignment
-        info["slot_recon"] = recon
-        info["slot_delta_recon"] = delta_recon
-        info["slot_recon_masks"] = recon_masks
+        if self.decode_current:
+            recon, delta_recon, recon_masks = self.slot_decoder(global_emb, slots, gate_hard)
+            info["slot_recon"] = recon
+            info["slot_delta_recon"] = delta_recon
+            info["slot_recon_masks"] = recon_masks
+        if global_emb.size(-1) != slots.size(-1):
+            raise ValueError(
+                "JointAdaptiveWTJEPA requires global and slot token dimensions to match before "
+                f"concatenation, got global_dim={global_emb.size(-1)} and slot_dim={slots.size(-1)}."
+            )
         info["emb"] = torch.cat([global_emb[:, :, None], slots], dim=2)
 
         if "action" in info:
@@ -664,11 +718,24 @@ class JointAdaptiveWTJEPA(nn.Module):
         return self.predictor(emb, act_emb)
 
     def predict_gate_logits(self, pred_emb):
-        object_slots = pred_emb[:, :, 1 : 1 + self.num_object_slots]
-        return self.gate_predictor(object_slots).squeeze(-1)
+        object_slots = pred_emb[..., 1 : 1 + self.num_object_slots, :]
+        slot_id_embedding = getattr(self, "_slot_id_embedding_ref", None)
+        if slot_id_embedding is None:
+            object_id = torch.zeros_like(object_slots)
+        else:
+            object_id = slot_id_embedding[:, : self.num_object_slots].to(
+                device=object_slots.device,
+                dtype=object_slots.dtype,
+            )
+            while object_id.ndim < object_slots.ndim:
+                object_id = object_id.unsqueeze(0)
+            object_id = object_id.expand_as(object_slots)
+        gate_input = torch.cat([object_slots, self.gate_id_strength * object_id], dim=-1)
+        return self.gate_predictor(gate_input).squeeze(-1)
 
     def predict_gate(self, pred_emb):
-        return torch.sigmoid(self.predict_gate_logits(pred_emb)).clamp(0.02, 0.98)
+        raw = torch.sigmoid(self.predict_gate_logits(pred_emb))
+        return self.min_gate + (1.0 - 2.0 * self.min_gate) * raw
 
     def decode_tokens(self, emb, object_gate=None):
         global_token = emb[:, :, 0]
@@ -724,9 +791,33 @@ class JointAdaptiveWTJEPA(nn.Module):
         while goal_slots.ndim < pred_slots.ndim:
             goal_slots = goal_slots.unsqueeze(1)
         goal_slots = goal_slots.expand_as(pred_slots)
-        slot_cost = entity_set_chamfer(pred_slots, goal_slots)
+        goal_gate = info_dict.get("goal_active_gate_prob")
+        if goal_gate is not None:
+            goal_gate = goal_gate[..., -1, :].detach()
+            while goal_gate.ndim < pred_slots.ndim - 1:
+                goal_gate = goal_gate.unsqueeze(1)
+            goal_gate = goal_gate.expand(pred_slots.shape[:-1])
+        pred_gate = self.predict_gate(pred_final).detach()
+        while pred_gate.ndim < pred_slots.ndim - 1:
+            pred_gate = pred_gate.unsqueeze(1)
+        pred_gate = pred_gate.expand(pred_slots.shape[:-1])
+
+        same_index_err = (pred_slots.float() - goal_slots.float()).pow(2).sum(dim=-1)
+        if goal_gate is None:
+            alpha = torch.ones_like(same_index_err)
+        else:
+            alpha = goal_gate * pred_gate
+        slot_cost_same = (same_index_err * alpha).sum(dim=-1) / alpha.sum(dim=-1).clamp_min(1e-6)
+        slot_cost_chamfer = entity_set_chamfer(pred_slots, goal_slots)
 
         mode = getattr(self, "planning_cost_mode", "global_slot")
+        slot_cost_mode = getattr(self, "planning_slot_cost_mode", "same_index")
+        if slot_cost_mode in {"chamfer", "chamfer_ablation"}:
+            slot_cost = slot_cost_chamfer
+        elif slot_cost_mode in {"same_index", "fixed_index", "gate_weighted_same_index"}:
+            slot_cost = slot_cost_same
+        else:
+            raise ValueError(f"Unknown planning_slot_cost_mode={slot_cost_mode}")
         slot_weight = getattr(self, "planning_slot_cost_weight", self.slot_cost_weight)
         if mode in {"global", "global_only"}:
             return global_cost
@@ -754,5 +845,6 @@ class JointAdaptiveWTJEPA(nn.Module):
         goal = self.encode(goal)
 
         info_dict["goal_emb"] = goal["emb"]
+        info_dict["goal_active_gate_prob"] = goal.get("active_gate_prob")
         info_dict = self.rollout(info_dict, action_candidates)
         return self.criterion(info_dict)

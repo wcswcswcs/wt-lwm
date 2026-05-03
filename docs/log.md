@@ -2074,3 +2074,1212 @@ Training started.
 First backward: all tracked parameters received gradients.
 GPU memory shortly after startup: about 22.5 GiB.
 ```
+
+## 2026-05-02 21:49 UTC - NaN/loss instability fix and restart
+
+User reported that loss became NaN and requested stopping the experiment, diagnosing, fixing, and restarting.
+
+Actions:
+
+- Stopped the running `wt_v21_train` tmux experiment.
+- Checked local run log for `nan`, `NaN`, exceptions, and loss tables.
+- The log did not contain a literal NaN before shutdown, but the run had a clear instability risk:
+  - early validation loss was dominated by SIGReg;
+  - SIGReg was being computed under bf16 autocast through random projections;
+  - initial validation SIGReg terms were large, e.g. global about 58.75, slot about 236, joint about 302.
+
+Fixes:
+
+- `module.py`
+  - `SIGReg.forward()` now casts `proj` to fp32, replaces non-finite values, clamps extreme values, and samples fp32 projection vectors.
+  - Final SIGReg scalar is guarded with `torch.nan_to_num`.
+- `train.py`
+  - v2.1 SIGReg calls now run inside `torch.autocast(..., enabled=False)`.
+  - Added diagnostics:
+    - `emb_absmax_metric`
+    - `pred_emb_absmax_metric`
+    - `patch_feature_absmax_metric`
+    - `nonfinite_emb_metric`
+    - `nonfinite_pred_emb_metric`
+    - `nonfinite_loss_metric`
+  - Optimizer loss is guarded with `torch.nan_to_num` after logging the non-finite loss indicator.
+- `config/train/wt_lewm_v2.yaml`
+  - Reduced v2.1 SIGReg weights:
+    - global: `0.09 -> 0.02`
+    - slot: `0.01 -> 0.002`
+    - joint: `0.002 -> 0.0005`
+
+Smoke test:
+
+```bash
+export STABLEWM_HOME=/workspace/stable_worldmodel
+.venv/bin/python train.py --config-name=wt_lewm_v2 data=pusht \
+  wandb.enabled=false \
+  trainer.max_epochs=1 \
+  +trainer.max_steps=4 \
+  +trainer.limit_train_batches=4 \
+  +trainer.limit_val_batches=1 \
+  loader.batch_size=128 \
+  num_workers=0 \
+  loader.num_workers=0 \
+  loader.persistent_workers=false \
+  loader.prefetch_factor=null \
+  subdir=stage-d-wt-v21-nanfix-smoke \
+  output_model_name=wt_lewm_v21_nanfix_smoke
+```
+
+Smoke result:
+
+```text
+status: success
+validate/loss: 3.836209 at sanity validation, then 3.471527 after 4 train steps
+fit/loss: 3.140966
+nonfinite_emb_metric: 0.0
+nonfinite_pred_emb_metric: 0.0
+nonfinite_loss_metric: 0.0
+first backward: all tracked parameters received gradients
+```
+
+Restarted formal run:
+
+```text
+tmux session: wt_v21_train
+run id: stage-d-wt-v21-joint-pusht-10ep-nanfix-wandb
+W&B: https://wandb.ai/edward20121127/lewm/runs/stage-d-wt-v21-joint-pusht-10ep-nanfix-wandb
+log: /workspace/stable_worldmodel/stage-d-wt-v21-joint-pusht-10ep-nanfix-wandb.log
+run dir: /workspace/stable_worldmodel/stage-d-wt-v21-joint-pusht-10ep-nanfix-wandb
+```
+
+Startup verification:
+
+```text
+validate/loss: 3.545713
+validate/nonfinite_emb_metric: 0.0
+validate/nonfinite_pred_emb_metric: 0.0
+validate/nonfinite_loss_metric: 0.0
+Training started.
+First backward: all tracked parameters received gradients.
+GPU memory shortly after startup: about 22.5 GiB.
+```
+
+## 2026-05-02 22:20 UTC - Restore console progress and step timing output
+
+User reported that the v2.1 training console no longer showed the useful old-style
+between-epoch validation information, progress context, or per-step timing.
+
+Actions:
+
+- Stopped the previous `stage-d-wt-v21-joint-pusht-10ep-nanfix-wandb` run before restarting.
+- Added a `ConsoleProgressCallback` in `train.py` that prints:
+  - train epoch start/end with `global_step`
+  - validation start/end with `global_step`
+  - periodic train step lines with `epoch`, `batch_idx`, `global_step`, `step_time`, samples/sec, loss, and lr
+  - periodic validation step lines with `epoch`, `batch_idx`, `global_step`, and `step_time`
+- Added W&B timing metrics:
+  - `fit/step_time_sec_metric`
+  - `fit/samples_per_sec_metric`
+  - `validate/step_time_sec_metric`
+- Enabled Lightning progress bars and set default console cadence in `config/train/wt_lewm_v2.yaml`:
+  - train print every 100 steps
+  - validation print every 20 batches
+
+Smoke test:
+
+```bash
+export STABLEWM_HOME=/workspace/stable_worldmodel
+.venv/bin/python train.py --config-name=wt_lewm_v2 data=pusht \
+  wandb.enabled=false \
+  trainer.max_epochs=1 \
+  +trainer.max_steps=3 \
+  +trainer.limit_train_batches=3 \
+  +trainer.limit_val_batches=1 \
+  loader.batch_size=8 \
+  num_workers=0 \
+  loader.num_workers=0 \
+  loader.persistent_workers=false \
+  loader.prefetch_factor=null \
+  console_log.train_every_n_steps=1 \
+  console_log.val_every_n_steps=1 \
+  subdir=stage-d-wt-v21-console-smoke \
+  output_model_name=wt_lewm_v21_console_smoke
+```
+
+Smoke result:
+
+```text
+status: success
+console output includes [train], [train-step], [validate], and [val-step] lines
+step timing and samples/sec are visible in the terminal
+W&B timing metric keys are created when W&B logging is enabled
+```
+
+## 2026-05-02 22:34 UTC - Gradient norm control and monitoring
+
+User requested explicit grad norm control and W&B monitoring.
+
+Actions:
+
+- Set Lightning gradient clipping to L2 norm clipping:
+  - `trainer.gradient_clip_val: 10.0`
+  - `trainer.gradient_clip_algorithm: norm`
+- Added `GradientNormCallback` to print and log:
+  - `fit/grad_norm_pre_clip_metric`
+  - `fit/grad_norm_clipped_metric`
+  - `fit/grad_clip_coef_metric`
+  - `fit/grad_clip_active_metric`
+- Console now prints `[grad]` lines with pre-clip norm, clipped norm, clip coefficient, and whether clipping was active.
+- SIGReg was tightened to run fully in fp32 under an internal autocast-disabled block, including inputs, buffers, random projection matrix, and trigonometric computations.
+
+Verification:
+
+```text
+SIGReg bf16 input test: output dtype is torch.float32 and finite=True
+grad clip smoke: max_norm=10 is reflected in [grad] console output
+```
+
+Restarted formal run:
+
+```text
+tmux session: wt_v21_train
+run id: stage-d-wt-v21-joint-pusht-10ep-gradclip10-wandb
+W&B: https://wandb.ai/edward20121127/lewm/runs/stage-d-wt-v21-joint-pusht-10ep-gradclip10-wandb
+log: /workspace/stable_worldmodel/stage-d-wt-v21-joint-pusht-10ep-gradclip10-wandb.log
+run dir: /workspace/stable_worldmodel/stage-d-wt-v21-joint-pusht-10ep-gradclip10-wandb
+```
+
+Startup verification:
+
+```text
+validate/nonfinite_loss_metric: 0.0
+first [grad]: grad_norm_pre_clip=9.62659, clip_coef=1.0000, clip_active=0, max_norm=10
+step 100: loss=2.71106, step_time=0.473s, samples/s=270.6, lr=3.589e-06
+```
+
+Root-cause status:
+
+```text
+The original v2.1 local logs did not contain a literal NaN/Inf traceback or the exact
+first NaN step. Therefore the unique root cause is not fully proven from logs.
+
+Strongest suspect:
+- SIGReg random-projection/trigonometric computation was effectively running under bf16 autocast.
+- Initial v2.1 sanity validation SIGReg terms were very large:
+  sig_global ~= 58-59, sig_slot ~= 234-265, sig_joint ~= 310-331.
+- There was no grad norm monitor before this fix, so a spike could not be tied to a specific step.
+
+Current mitigation and observability:
+- SIGReg is now internally forced to fp32.
+- nonfinite emb/pred/loss metrics are logged before loss guarding.
+- grad norm, clipped norm, clip coefficient, and clip-active flag are logged to W&B.
+```
+
+Follow-up W&B history inspection:
+
+```text
+old run: stage-d-wt-v21-joint-pusht-10ep-step2-wandb
+last finite logged step: 32599
+first NaN logged step: 32649
+
+At step 32649, all inspected shared-branch metrics became NaN together:
+- fit/loss
+- fit/active_count_loss
+- fit/patch_next_loss
+- fit/patch_current_loss
+- fit/sig_global_loss
+- fit/sig_slot_loss
+- fit/sig_joint_loss
+- fit/gate_next_loss
+- fit/assignment_entropy_metric
+- fit/assignment_pmax_metric
+- fit/decoder_mask_entropy_metric
+- fit/decoder_mask_pmax_metric
+- fit/active_slot_count_mean_metric
+- fit/gate_entropy_metric
+
+Interpretation:
+- This pattern is more consistent with an optimizer update corrupting shared model
+  state, especially the encoder/slot-tokenizer/gate path, than with one isolated
+  loss term becoming NaN.
+- The old run had no grad norm or direct gate/assignment nonfinite monitors, so
+  the exact tensor that first became non-finite still cannot be proven.
+- Added direct monitoring for slot/gate/assignment/decoder-mask/reconstruction
+  nonfinite rates and absmax values for the restarted run.
+```
+
+Fail-fast loss monitor:
+
+```text
+Added per-loss nonfinite monitoring for:
+- global_next_loss
+- slot_next_loss
+- slot_chamfer_loss
+- patch_current_loss
+- patch_next_loss
+- delta_patch_loss
+- active_count_loss
+- slot_dup_loss
+- gate_next_loss
+- sig_global_loss
+- sig_slot_loss
+- sig_joint_loss
+- final loss
+
+Logged metrics:
+- fit|validate/nonfinite_<loss_name>_metric
+- fit|validate/<loss_name>_absmax_metric
+- fit|validate/first_nonfinite_loss_index_metric
+- fit|validate/nonfinite_any_loss_metric
+
+Behavior:
+- If any watched loss is NaN/Inf, training prints a line like:
+  [nonfinite-loss] stage=fit global_step=... first=<loss_name> bad_losses=...
+- In fit stage, if `nonfinite_monitor.skip_update=true`, the module skips
+  `manual_backward` and `optimizer.step`, clears optimizer gradients, and continues.
+- If `nonfinite_monitor.fail_fast=true`, it raises `FloatingPointError` instead.
+```
+
+Skip-update verification:
+
+```text
+normal smoke:
+- nonfinite_any_loss_metric=0
+- training proceeds with normal [grad] and [train-step] lines
+
+injected NaN smoke with debug_force_nan_step=0:
+- printed: [nonfinite-loss] stage=fit global_step=0 first=patch_next_loss bad_losses=patch_next_loss,loss
+- printed: [skip-update] global_step=0 batch_idx=0 first_nonfinite_loss_index=4
+- global_step stayed at 0 for skipped batches, confirming no optimizer update happened
+- fit/nonfinite_patch_next_loss_metric=1
+```
+
+Restarted formal skip-on-NaN run:
+
+```text
+tmux session: wt_v21_train
+run id: stage-d-wt-v21-joint-pusht-10ep-skipnan-wandb
+W&B: https://wandb.ai/edward20121127/lewm/runs/stage-d-wt-v21-joint-pusht-10ep-skipnan-wandb
+log: /workspace/stable_worldmodel/stage-d-wt-v21-joint-pusht-10ep-skipnan-wandb.log
+```
+
+Startup verification:
+
+```text
+validate/first_nonfinite_loss_index_metric: -1.0
+validate/nonfinite_any_loss_metric: 0.0
+step 100: loss=2.69009, step_time=0.498s, samples/s=257.1
+grad step 100: grad_norm_pre_clip=5.31682, clip_active=0, max_norm=10
+```
+
+## 2026-05-02 22:31 UTC - Lower slot chamfer weight and restart
+
+User observed that `slot_chamfer_loss` was large and requested lowering:
+
+```yaml
+slot_chamfer:
+  weight: 0.005
+```
+
+Reasoning:
+
+```text
+previous validate/slot_chamfer_loss ~= 57.5
+previous weight 0.02 -> weighted contribution ~= 1.15
+previous validate/loss ~= 3.71
+
+new weight 0.005 makes the same raw scale contribute ~= 0.25-0.33,
+so slot matching remains present but no longer dominates early training.
+```
+
+Smoke verification:
+
+```text
+validate/slot_chamfer_loss: 65.15036
+weighted contribution at 0.005: about 0.326
+validate/loss: 1.15270
+fit step 1 loss: 1.39446
+nonfinite_slot_chamfer_loss_metric: 0.0
+```
+
+Restarted formal run:
+
+```text
+tmux session: wt_v21_train
+run id: stage-d-wt-v21-joint-pusht-10ep-chamfer005-skipnan-wandb
+W&B: https://wandb.ai/edward20121127/lewm/runs/stage-d-wt-v21-joint-pusht-10ep-chamfer005-skipnan-wandb
+log: /workspace/stable_worldmodel/stage-d-wt-v21-joint-pusht-10ep-chamfer005-skipnan-wandb.log
+```
+
+Startup verification:
+
+```text
+validate/loss: 2.85766
+validate/slot_chamfer_loss: 53.05740
+weighted chamfer contribution: about 0.265
+first grad norm: 3.48239
+step 100 loss: 2.07660
+step 100 grad_norm_pre_clip: 6.05468
+```
+
+Paused by user:
+
+```text
+Stopped run stage-d-wt-v21-joint-pusht-10ep-chamfer005-skipnan-wandb.
+The run had reached at least global_step 5600 before shutdown.
+Recent loss around pause: about 1.34-1.38.
+No skip-update or nonfinite-loss event was observed in the recent log tail.
+GPU process was explicitly terminated and GPU compute app list was cleared.
+```
+
+Restarted formal run:
+
+```text
+tmux session: wt_v21_train
+run id: stage-d-wt-v21-joint-pusht-10ep-nantrace-wandb
+W&B: https://wandb.ai/edward20121127/lewm/runs/stage-d-wt-v21-joint-pusht-10ep-nantrace-wandb
+log: /workspace/stable_worldmodel/stage-d-wt-v21-joint-pusht-10ep-nantrace-wandb.log
+```
+
+Startup verification:
+
+```text
+validate/first_nonfinite_loss_index_metric: -1.0
+validate/nonfinite_any_loss_metric: 0.0
+step 100: loss=2.71989, step_time=0.498s, samples/s=257.3
+grad step 100: grad_norm_pre_clip=6.73938, clip_active=0, max_norm=10
+```
+
+## 2026-05-03 00:16 UTC - WT-LeWM v2.2 concept-consistent slots
+
+Implemented the v2.2 concept-consistent slot plan and loss revision:
+
+```text
+- wm.type: wt_lewm_v2_2
+- object/register slots: 4 + 1
+- deterministic slot init with shared slot_id_embedding
+- slot identity injected into tokenizer queries, gate predictor, patch decoder, and slot predictor
+- planning slot cost defaults to same-index/gate-weighted matching instead of Chamfer
+- main optimized losses: global_next, slot_next, patch_next, sig_global, sig_slot, sig_patch_target, slot_budget
+- diagnostic-only/zero-weight by default: slot_chamfer, patch_current, delta_patch, gate_next, duplicate, joint SIGReg
+- added same-index/Hungarian ratio, slot switch rate, patch health/collapse metrics, active-slot cosine metrics
+- kept nonfinite-loss monitor, skip-update behavior, console progress, and grad norm clipping/monitoring at max_norm=10
+```
+
+Smoke test:
+
+```text
+command: wt_lewm_v2_2 smoke, max_steps=2, batch_size=8, wandb disabled
+result: passed train + validation
+validate/loss: 2.26029
+fit/loss: 2.51648
+validate/structured_pred_loss: 0.63662
+validate/sig_patch_target_loss: 117.97845
+validate/nonfinite_any_loss_metric: 0.0
+fit/nonfinite_any_loss_metric: 0.0
+same_hungarian_ratio_metric: about 1.000
+grad_norm_pre_clip: 4.04 then 3.99, clip_active=0
+duplicate optimizer parameter warning: not present after sharing slot_id_embedding by reference
+```
+
+Started formal run:
+
+```text
+tmux session: wt_v22_train
+run id: stage-e-wt-v22-concept-pusht-10ep-wandb
+W&B: https://wandb.ai/edward20121127/lewm/runs/stage-e-wt-v22-concept-pusht-10ep-wandb
+log: /workspace/stable_worldmodel/stage-e-wt-v22-concept-pusht-10ep-wandb.log
+```
+
+Startup verification:
+
+```text
+validate/loss: 28.85616
+validate/structured_pred_loss: 0.70672
+validate/sigreg_loss: 28.14944
+validate/sig_global_loss: 59.20824
+validate/sig_slot_loss: 311.95227
+validate/sig_patch_target_loss: 2126.09326
+validate/same_hungarian_ratio_metric: 1.000006
+validate/patch_target_variance_per_dim_mean_metric: 0.00337
+validate/nonfinite_sig_patch_target_loss_metric: 0.0
+validate/nonfinite_structured_pred_loss_metric: 0.0
+step 100: loss=22.0966, step_time=0.635s, samples/s=201.5
+grad step 100: grad_norm_pre_clip=10, grad_norm_clipped=10, max_norm=10
+step 200: loss=19.3969, step_time=0.635s, samples/s=201.5
+grad step 200: grad_norm_pre_clip=10, grad_norm_clipped=10, max_norm=10
+```
+
+Conclusion:
+
+```text
+The v2.2 implementation is smoke-test clean and the formal W&B run is active.
+No NaN, skip-update, traceback, or duplicate-parameter warning has appeared during startup.
+Initial total loss is dominated by SIGReg, especially sig_patch_target_loss; structured prediction itself is in a normal range.
+By step 200 the logged training loss has fallen from 22.0966 to 19.3969 while grad norm clipping keeps the update bounded at 10.
+This run should be watched for whether the patch SIGReg scale slows structured prediction learning.
+```
+
+## 2026-05-03 00:32 UTC - v2.2 risk review fixes and restart
+
+Reviewed the reported implementation risks. Changes made:
+
+```text
+1. slot_dim/embed_dim mismatch: correct risk. Added construction-time check in train.py and runtime guard in JointAdaptiveWTJEPA.encode().
+2. inactive slot update: correct risk. Slot mask now gates the GRU+MLP writeback, so closed/low-gate slots keep most of their previous state.
+3. gate clamp gradient: correct risk. Replaced clamp(sigmoid) with affine bounded sigmoid.
+4. train/eval gate mismatch: correct risk. Default v2.2 config now uses soft gates throughout; hard gate remains optional via wm.slot_hard_gate.
+5. slot SIGReg active awareness: partial risk. Added active-gate filtering for v2.2 slot SIGReg with fallback when too few active samples exist.
+6. patch recon/stat anti-collapse: code already existed, but config had zero weights. Enabled patch_recon_weight=0.001 and patch_stat_weight=0.01.
+7. slot budget all-open: config risk. Tightened k_max from 4 to 3 for 4 object slots.
+8. planning cost scale: correct risk. Same-index slot planning error now sums over embedding dims, matching global cost scale.
+9. old auxiliary losses: config was already correct. Chamfer/current/delta/gate-next/dup/joint SIGReg stay zero-weight metrics by default.
+```
+
+Stopped previous run:
+
+```text
+run id: stage-e-wt-v22-concept-pusht-10ep-wandb
+reached at least global_step 1200
+recent loss before stop: 6.98889 at step 1200
+no NaN or traceback observed before stopping
+```
+
+Smoke verification after fixes:
+
+```text
+command: wt_lewm_v2_2 fix smoke, max_steps=2, batch_size=8, wandb disabled
+result: passed train + validation
+validate/loss: 2.43149
+validate/structured_pred_loss: 0.67719
+validate/sig_patch_target_loss: 120.81552
+validate/sig_patch_recon_loss: 111.50026
+validate/patch_stat_loss: 0.14235
+validate/active_slot_count_mean_metric: 2.35938
+validate/nonfinite_any_loss_metric: 0.0
+fit/loss: 2.70577
+grad_norm_pre_clip: 4.39 then 4.52, clip_active=0
+duplicate optimizer parameter warning: not present
+```
+
+Restarted formal run:
+
+```text
+tmux session: wt_v22_train
+active tmux window: log
+run id: stage-e-wt-v22-concept-fixes-pusht-10ep-wandb
+W&B: https://wandb.ai/edward20121127/lewm/runs/stage-e-wt-v22-concept-fixes-pusht-10ep-wandb
+log: /workspace/stable_worldmodel/stage-e-wt-v22-concept-fixes-pusht-10ep-wandb.log
+```
+
+Startup verification:
+
+```text
+validate/loss: 29.85384
+validate/structured_pred_loss: 0.66352
+validate/sigreg_loss: 29.19032
+validate/sig_patch_target_loss: 2043.45654
+validate/sig_patch_recon_loss: 1794.39441
+validate/patch_stat_loss: 0.19512
+validate/active_slot_count_mean_metric: 2.57422
+validate/slot_budget_loss: 0.0
+validate/nonfinite_any_loss_metric: 0.0
+step 100: loss=23.4066, step_time=0.642s, samples/s=199.5
+grad step 100: grad_norm_pre_clip=10, grad_norm_clipped=10, clip_active=1, max_norm=10
+```
+
+Conclusion:
+
+```text
+The reported issues were mostly valid. The fixed run is active and smoke-test clean.
+No NaN, skip-update, traceback, or duplicate-parameter warning has appeared in the new startup.
+Patch SIGReg terms dominate the total loss at startup; structured prediction remains in a normal range.
+```
+
+## 2026-05-03 00:41 UTC - Rename active count diagnostic to budget range loss
+
+Clarified the v2.2 slot count objective:
+
+```text
+- v2.2 no longer optimizes active_count_loss.
+- Active slot count is logged as active_count_metric only.
+- The optimized count objective is now explicitly named slot_budget_range_loss.
+- slot_budget_range_loss = mean(relu(k_min - active_count)^2 + relu(active_count - k_max)^2)
+- config adaptive.count_weight set to 0.0 for the v2.2 config to avoid confusion.
+- v2.1 forward keeps active_count_loss for backward compatibility, but current wm.type=wt_lewm_v2_2 does not use it.
+```
+
+Smoke verification:
+
+```text
+command: wt_lewm_v2_2 budgetrange smoke, max_steps=2, batch_size=8, wandb disabled
+result: passed train + validation
+active_count_loss in log: absent
+validate/active_count_metric: 2.51563 then 2.5
+validate/slot_budget_range_loss: 0.0
+validate/nonfinite_slot_budget_range_loss_metric: 0.0
+validate/loss: 2.62356
+fit/loss: 2.89935
+grad_norm_pre_clip: 5.12 then 5.26, clip_active=0
+```
+
+Restarted clean formal run:
+
+```text
+tmux session: wt_v22_train
+active tmux window: log
+run id: stage-e-wt-v22-budgetrange-pusht-10ep-wandb
+W&B: https://wandb.ai/edward20121127/lewm/runs/stage-e-wt-v22-budgetrange-pusht-10ep-wandb
+log: /workspace/stable_worldmodel/stage-e-wt-v22-budgetrange-pusht-10ep-wandb.log
+```
+
+Startup verification:
+
+```text
+active_count_loss in log: absent
+validate/active_count_metric: 2.35940
+validate/slot_budget_range_loss: 0.0
+validate/nonfinite_slot_budget_range_loss_metric: 0.0
+validate/nonfinite_any_loss_metric: 0.0
+validate/structured_pred_loss: 0.68104
+validate/loss: 34.51793
+grad step 0: grad_norm_pre_clip=10, grad_norm_clipped=10, clip_active=0
+step 100: loss=26.7148, step_time=0.678s, samples/s=188.8
+grad step 100: grad_norm_pre_clip=10, grad_norm_clipped=10, clip_active=0
+```
+
+## 2026-05-03 15:00 UTC - v2.2 training performance cleanup and resume
+
+Reason:
+
+```text
+The v2.2 run was slower and used more memory than the LWM baseline. The main
+avoidable costs were training-time diagnostic decoders and SIGReg diagnostics
+that do not contribute gradients.
+```
+
+Changes:
+
+```text
+- Metric-only SIGReg diagnostics now run only during validation:
+  sig_patch_recon_loss_metric, sig_joint_loss_metric.
+- Pos-only and slot-shuffle decoder anti-shortcut tests now run only during
+  validation.
+- During fit, when patch_current.weight=0, JointAdaptiveWTJEPA skips the
+  current-frame slot decoder and keeps only the next-token prediction decoder.
+- Patch SIGReg workload reduced:
+  patch_num_patches: 32 -> 16
+  num_proj: 1024 -> 512
+- Added torch.set_float32_matmul_precision("high").
+- SIGReg no longer forces float32 at the training call sites and keeps CUDA
+  half/bfloat16 compute where autocast provides it.
+```
+
+Verification:
+
+```text
+py_compile train.py module.py jepa.py: passed
+CUDA bf16 SIGReg sanity: finite, output dtype bfloat16
+```
+
+Resume status:
+
+```text
+Stopped the pre-optimization process after epoch 3 checkpoint was written.
+Resumed from:
+/workspace/stable_worldmodel/stage-e-wt-v22-sigreg-light-pusht-10ep-wandb/wt_lewm_v2_2_sigreg_light_pusht_10ep_wandb_weights.ckpt
+
+W&B run id: stage-e-wt-v22-sigreg-light-pusht-10ep-wandb
+W&B run URL: https://wandb.ai/edward20121127/lewm/runs/stage-e-wt-v22-sigreg-light-pusht-10ep-wandb
+Optimized resume log:
+/workspace/stable_worldmodel/stage-e-wt-v22-sigreg-light-pusht-10ep-wandb_optimized_resume.log
+```
+
+Observed after optimized resume:
+
+```text
+restore: global_step=41799, validation epoch=3 completed, training resumed at epoch=4
+step 41900: step_time=0.440s, samples/s=290.6, loss=0.355381
+step 42000: step_time=0.438s, samples/s=292.6, loss=0.349764
+step 42100: step_time=0.442s, samples/s=289.6, loss=0.332953
+GPU memory during optimized fit: about 20.5 GiB / 46.1 GiB
+
+Previous pre-optimization epoch-3 fit was around 0.55s per logged step
+(about 232 samples/s). The optimized path is now around 0.44s per logged
+step (about 290 samples/s), roughly a 20% step-time improvement.
+```
+
+## 2026-05-03 16:48 UTC - Increase patch reconstruction supervision
+
+Reason:
+
+```text
+Validation visualization showed current recon and predicted next patch features
+were still weak/noisy. To make the decoder and patch prediction learn more
+directly, patch reconstruction weights were increased after epoch 4 validation
+finished.
+```
+
+Config change:
+
+```text
+loss.patch_current.weight: 0.0 -> 0.3
+loss.patch_next.weight: 0.1 -> 0.3
+```
+
+Resume:
+
+```text
+Stopped the previous process after epoch 4 validation and checkpoint save.
+Resumed from:
+/workspace/stable_worldmodel/stage-e-wt-v22-sigreg-light-pusht-10ep-wandb/wt_lewm_v2_2_sigreg_light_pusht_10ep_wandb_weights.ckpt
+
+W&B run id: stage-e-wt-v22-sigreg-light-pusht-10ep-wandb
+W&B URL: https://wandb.ai/edward20121127/lewm/runs/stage-e-wt-v22-sigreg-light-pusht-10ep-wandb
+Log:
+/workspace/stable_worldmodel/stage-e-wt-v22-sigreg-light-pusht-10ep-wandb_patchcur03_patchnext03_resume.log
+```
+
+Startup verification:
+
+```text
+Restored all states from weights checkpoint.
+validate epoch=4/10 completed at global_step=55732.
+train epoch=5/10 started at global_step=55732.
+first logged step: global_step=55800, loss=0.500163,
+structured=0.3722, sigreg=0.1279, grad_norm=1.67735, clipping=off.
+```
+
+## 2026-05-03 18:38 UTC - WT-LeWM v2.3 EUPE ViT-T/16 implementation and launch
+
+User requested stopping the current model training and implementing v2.3 from
+`docs/wt_lewm_v2_3_eupe_vitt16_plan.md`, using EUPE code from
+`third_party/EUPE`.
+
+Paused:
+
+```text
+Stopped the active v2.2 process in tmux session wt_v22_train.
+Last observed v2.2 run:
+stage-e-wt-v22-sigreg-light-pusht-10ep-wandb_patchcur03_patchnext03_resume.log
+```
+
+Implemented:
+
+```text
+- Added EUPEViTWrapper around EUPE ViT models, returning a HF-style
+  last_hidden_state = [cls, patch_tokens].
+- Added FeatureAdaptor:
+  LayerNorm -> Linear -> GELU -> Linear -> LayerNorm.
+- Added wm.type=wt_lewm_v2_3_eupe branch in train.py.
+- Added config/train/wt_lewm_v2_3.yaml:
+  img_size=256, patch_size=16, EUPE ViT-T/16 frozen,
+  6 object slots + 1 register slot, batch_size=64.
+- Used HuggingFace EUPE ViT-T weights:
+  https://huggingface.co/facebook/EUPE-ViT-T/resolve/main/EUPE-ViT-T.pt
+  because the fbaipublicfiles URL in the upstream EUPE hub returned HTTP 403.
+- Kept EUPE base frozen and run under no_grad; adaptor and WT-LeWM backend are
+  trainable.
+- Fixed v2.2/v2.3 forward so patch_current.weight > 0 now really enters
+  structured_pred_loss instead of only logging patch_current_loss_metric.
+- Switched predicted gate decoding to model.predict_gate(), so it uses the
+  affine sigmoid path rather than clamp(sigmoid).
+- Added active patch_recon SIGReg and patch_stat loss support when their
+  weights are nonzero.
+```
+
+Verification:
+
+```text
+py_compile train.py module.py jepa.py: passed
+git diff --check: passed
+EUPE wrapper forward @256:
+  hidden: (2, 257, 192)
+  adapted: (2, 257, 192)
+  EUPE requires_grad: False
+
+Smoke command:
+  wt_lewm_v2_3, max_steps=2, batch_size=4, wandb disabled
+
+Smoke result:
+  passed train + validation
+  EUPE base frozen params: 5,492,160
+  trainable backend params: 6,430,454
+  validate/loss: 0.16046
+  validate/structured_pred_loss: 0.14405
+  validate/sigreg_loss: 0.01641
+  validate/nonfinite_any_loss_metric: 0.0
+```
+
+SIGReg adjustment:
+
+```text
+The first formal v2.3 run showed SIGReg still dominating early training:
+  step 300: structured=0.09843, sigreg=0.1649
+
+Stopped that early run and restarted a clean run with lighter SIGReg:
+  global_weight: 0.001 -> 0.0003
+  slot_weight: 0.0001 -> 0.00003
+  patch_target_weight: 0.0001 -> 0.00003
+  patch_recon_weight: 0.00003 -> 0.00001
+  patch_stat_weight: 0.001 -> 0.0003
+```
+
+Current formal run:
+
+```text
+tmux session: wt_v23_train
+tmux log window: wt_v23_train:log
+run id: stage-f-wt-v23-eupe-vitt16-frozen-siglight-pusht-10ep-wandb
+W&B: https://wandb.ai/edward20121127/lewm/runs/stage-f-wt-v23-eupe-vitt16-frozen-siglight-pusht-10ep-wandb
+log: /workspace/stable_worldmodel/stage-f-wt-v23-eupe-vitt16-frozen-siglight-pusht-10ep-wandb.log
+```
+
+Startup verification:
+
+```text
+EUPE load: missing keys []
+EUPE unexpected keys: projection heads only, ignored by strict=False
+validate epoch=1/10 completed at global_step=0
+train epoch=1/10 started
+step 100: loss=0.202863, structured=0.1376, sigreg=0.06524, grad_norm=1.1687
+step 200: loss=0.180196, structured=0.1101, sigreg=0.07013, grad_norm=0.4991
+step 300: loss=0.170083, structured=0.1102, sigreg=0.05986, grad_norm=0.4728
+GPU memory: about 5.25 GiB / 46.1 GiB
+```
+
+## 2026-05-03 - v2.2 eval visualization at epoch 2
+
+User asked to inspect validation visualizations before continuing training. The run was allowed to finish epoch 2 naturally, then paused after the epoch 2 checkpoint was written.
+
+```text
+run id: stage-e-wt-v22-sigreg-light-pusht-10ep-wandb
+W&B: https://wandb.ai/edward20121127/lewm/runs/stage-e-wt-v22-sigreg-light-pusht-10ep-wandb
+epoch 2 checkpoint global_step: 27866
+weights ckpt: /workspace/stable_worldmodel/stage-e-wt-v22-sigreg-light-pusht-10ep-wandb/wt_lewm_v2_2_sigreg_light_pusht_10ep_wandb_weights.ckpt
+```
+
+Added validation visualization panels in `train.py`:
+
+```text
+- slot identity panel: RGB frames, tokenizer assignment maps, decoder mask maps, gate curves/bars, slot centers, slot cosine matrix
+- prediction panel: current/next/goal RGB, target/predicted feature PCA, next error, target/predicted delta norm, delta error, focal weight, current recon error
+- decoder shortcut panel: normal decoder, pos-only decoder, slot-shuffle decoder and error differences
+```
+
+Validation-only visualization test:
+
+```text
+result: passed
+validate/loss: 3.76352
+W&B upload: passed, same run id, logged at step 27866
+local files:
+- /workspace/stable_worldmodel/stage-e-wt-v22-sigreg-light-pusht-10ep-wandb/visualizations/epoch_2_end_step_27866_batch_0_sample_0_slot_identity.png
+- /workspace/stable_worldmodel/stage-e-wt-v22-sigreg-light-pusht-10ep-wandb/visualizations/epoch_2_end_step_27866_batch_0_sample_0_prediction.png
+- /workspace/stable_worldmodel/stage-e-wt-v22-sigreg-light-pusht-10ep-wandb/visualizations/epoch_2_end_step_27866_batch_0_sample_0_decoder_shortcut.png
+```
+
+Training resumed only after the user confirmed to continue:
+
+```text
+tmux session: wt_v22_train
+active tmux window: log
+resume log: /workspace/stable_worldmodel/stage-e-wt-v22-sigreg-light-pusht-10ep-wandb_resumed_after_evalviz.log
+restored from: wt_lewm_v2_2_sigreg_light_pusht_10ep_wandb_weights.ckpt
+restore point: global_step=27866
+first resumed train step: epoch=3/10, global_step=27900, loss=0.919066, grad_norm=2.98655, clipping=off
+```
+
+## 2026-05-03 07:31 UTC - Restarted without gradient clipping
+
+Reason:
+
+```text
+The clipped run was not converging satisfactorily. User requested no grad norm
+restriction and a restart.
+```
+
+Changes:
+
+```text
+- trainer.gradient_clip_val: null
+- grad_control.max_norm: null
+- GradientNormCallback now supports monitor-only mode.
+- Raw grad norm is still printed to console and uploaded to W&B as
+  fit/grad_norm_metric / fit/grad_norm_pre_clip_metric.
+- When clipping is disabled, console output is explicit:
+  [grad] ... grad_norm=<value> clipping=off
+```
+
+Smoke verification:
+
+```text
+command: wt_lewm_v2_2 no-grad-clip smoke, max_steps=2, batch_size=8, wandb disabled
+result: passed train + validation
+Lightning optimizer summary clip val: None
+grad step 0: grad_norm=4.56044, clipping=off
+grad step 1: grad_norm=4.57155, clipping=off
+validate/loss after smoke: 2.53759
+```
+
+Restarted formal run:
+
+```text
+tmux session: wt_v22_train
+active tmux window: log
+run id: stage-e-wt-v22-lossdoc-nogradclip-pusht-10ep-wandb
+W&B: https://wandb.ai/edward20121127/lewm/runs/stage-e-wt-v22-lossdoc-nogradclip-pusht-10ep-wandb
+log: /workspace/stable_worldmodel/stage-e-wt-v22-lossdoc-nogradclip-pusht-10ep-wandb.log
+```
+
+Startup / early training verification:
+
+```text
+Lightning optimizer summary clip val: None
+validate/loss: 33.31221
+validate/structured_pred_loss: 0.70105
+validate/sigreg_loss: 32.61116
+validate/nonfinite_any_loss_metric: 0.0
+grad step 0: grad_norm=67.6995, clipping=off
+step 100: loss=26.1012, step_time=0.541s, samples/s=236.8, grad_norm=49.7807
+step 200: loss=20.6466, step_time=0.584s, samples/s=219.0, grad_norm=96.9934
+step 300: loss=19.3505, step_time=0.538s, samples/s=237.9, grad_norm=58.0779
+step 400: loss=18.1282, step_time=0.541s, samples/s=236.8, grad_norm=100.461
+status: training process alive on GPU; no nonfinite-loss or skip-update observed so far.
+```
+
+## 2026-05-03 08:00 UTC - SIGReg loss was dominating; rebalanced and restarted
+
+Observation:
+
+```text
+The previous no-grad-clip run was numerically dominated by weighted SIGReg.
+
+Initial validation before rebalancing:
+- validate/loss: 33.31221
+- validate/structured_pred_loss: 0.70105
+- validate/sigreg_loss: 32.61116
+
+Weighted SIGReg decomposition:
+- global: 0.09 * 59.54831 ~= 5.36
+- slot: 0.005 * 1285.81348 ~= 6.43
+- patch_target: 0.01 * 2082.27466 ~= 20.82
+
+Conclusion:
+SIGReg accounted for roughly 98% of total loss, so the optimizer was mostly
+following distribution regularization rather than next-state prediction.
+```
+
+Code / logging changes:
+
+```text
+- Added weighted SIGReg components:
+  sig_global_weighted_loss
+  sig_slot_weighted_loss
+  sig_patch_target_weighted_loss
+- Added fraction metrics:
+  sigreg_loss_fraction_metric
+  structured_loss_fraction_metric
+  per-component weighted SIGReg fractions
+- Console train-step now prints:
+  loss, structured, sigreg, sigG, sigS, sigP, budget, lr
+```
+
+First rebalancing attempt:
+
+```text
+weights:
+- global_weight: 0.003
+- slot_weight: 0.0001
+- patch_target_weight: 0.0001
+
+Formal run:
+- run id: stage-e-wt-v22-sigreg-balanced-pusht-10ep-wandb
+- W&B: https://wandb.ai/edward20121127/lewm/runs/stage-e-wt-v22-sigreg-balanced-pusht-10ep-wandb
+
+Result:
+- startup validate/structured_pred_loss: 0.67545
+- startup validate/sigreg_loss: 0.51858
+- startup sigreg fraction: 43.4%
+- step 300: structured=0.3654, sigreg=0.3695
+
+Conclusion:
+Much better than 98%, but still too strong for an auxiliary regularizer.
+Stopped this run and reduced SIGReg one more step.
+```
+
+Current rebalanced run:
+
+```text
+weights:
+- global_weight: 0.001
+- slot_weight: 0.00003
+- patch_target_weight: 0.00003
+
+Smoke:
+- result: passed train + validation
+- validate/structured_pred_loss: 0.66510
+- validate/sigreg_loss: 0.01004
+- validate/sigreg_loss_fraction_metric: 1.49%
+- fit step 2: structured=0.8533, sigreg=0.00918
+
+Formal run:
+- tmux session: wt_v22_train
+- active tmux window: log
+- run id: stage-e-wt-v22-sigreg-light-pusht-10ep-wandb
+- W&B: https://wandb.ai/edward20121127/lewm/runs/stage-e-wt-v22-sigreg-light-pusht-10ep-wandb
+- log: /workspace/stable_worldmodel/stage-e-wt-v22-sigreg-light-pusht-10ep-wandb.log
+
+Startup / early training:
+- validate/loss: 0.82861
+- validate/structured_pred_loss: 0.67228
+- validate/sigreg_loss: 0.15634
+- validate/sigreg_loss_fraction_metric: 18.9%
+- validate/nonfinite_any_loss_metric: 0.0
+- step 100: loss=0.554361, structured=0.4151, sigreg=0.1392
+- step 100 weighted SIGReg: sigG=0.03994, sigS=0.03834, sigP=0.06094
+- step 100 grad_norm=1.68305, clipping=off
+
+Conclusion:
+SIGReg is no longer the dominant term. It remains visible enough to act as a
+collapse guard, while structured prediction now drives the objective.
+```
+
+## 2026-05-03 00:55 UTC - Loss revision audit: delta patch metric-only
+
+Audited implementation against `docs/wt_lewm_v2_2_loss_revision.md`.
+
+Answer:
+
+```text
+Before this cleanup, delta_patch_loss was computed and logged, but its config weight was 0.0, so it did not contribute gradients.
+However, the W&B key was still named delta_patch_loss, which made it look like an optimized loss.
+```
+
+Changes made to align the implementation with the loss revision:
+
+```text
+Optimized v2.2 loss now contains only:
+- structured_pred_loss = global_next + slot_next + patch_next
+- sigreg_loss = sig_global + sig_slot + sig_patch_target
+- slot_budget_range_loss
+
+Metric-only / default-off diagnostics are now logged with *_loss_metric names:
+- slot_chamfer_loss_metric
+- patch_current_loss_metric
+- delta_patch_loss_metric
+- gate_next_loss_metric
+- slot_dup_loss_metric
+- sig_joint_loss_metric
+- sig_patch_recon_loss_metric
+- patch_stat_loss_metric
+
+Config reset to document defaults for recon/stat regularizers:
+- sigreg.patch_recon_weight: 0.0
+- sigreg.patch_stat_weight: 0.0
+```
+
+Smoke verification:
+
+```text
+command: wt_lewm_v2_2 lossdoc smoke, max_steps=2, batch_size=8, wandb disabled
+result: passed train + validation
+delta_patch_loss bare key: absent
+delta_patch_loss_metric: present
+validate/loss: 2.62106
+validate/structured_pred_loss: 0.66180
+validate/sigreg_loss: 1.95926
+validate/slot_budget_range_loss: 0.0
+fit/loss: 2.85504
+grad_norm_pre_clip: 4.74 then 4.43, clip_active=0
+```
+
+Restarted formal run:
+
+```text
+tmux session: wt_v22_train
+active tmux window: log
+run id: stage-e-wt-v22-lossdoc-pusht-10ep-wandb
+W&B: https://wandb.ai/edward20121127/lewm/runs/stage-e-wt-v22-lossdoc-pusht-10ep-wandb
+log: /workspace/stable_worldmodel/stage-e-wt-v22-lossdoc-pusht-10ep-wandb.log
+```
+
+Startup verification:
+
+```text
+validate/loss: 33.97760
+validate/structured_pred_loss: 0.65714
+validate/sigreg_loss: 33.32046
+validate/sig_patch_target_loss: 2156.00049
+validate/sig_patch_recon_loss_metric: 1761.24548
+validate/delta_patch_loss_metric: 0.02069
+validate/nonfinite_any_loss_metric: 0.0
+step 100: loss=25.7375, step_time=0.550s, samples/s=232.6
+grad step 100: grad_norm_pre_clip=10, grad_norm_clipped=10, clip_active=0
+```
+
+## 2026-05-03 18:47 UTC - WT-LeWM v2.3 EUPE frozen5 / LoRA5 schedule
+
+User requested v2.3 training as one continuous 10-epoch run: first 5 epochs
+with EUPE frozen, then last 5 epochs with LoRA adapters enabled.
+
+Implementation:
+
+```text
+- Added LoRAQKVLinear for EUPE combined qkv projections.
+- Installed LoRA on q/v slices of the last 4 EUPE ViT-T/16 blocks.
+- Kept EUPE base weights frozen at all times.
+- Added EUPELoRAScheduleCallback:
+  - epoch 1-5: LoRA installed but inactive, so EUPE forward uses no grad.
+  - epoch 6-10: LoRA active, EUPE forward builds graph only through LoRA.
+- Config:
+  - wm.lora.enabled: True
+  - wm.lora.rank: 4
+  - wm.lora.alpha: 8.0
+  - wm.lora.layers: last_4
+  - wm.lora.start_epoch: 5
+```
+
+Verification:
+
+```text
+py_compile train.py module.py jepa.py: passed
+git diff --check: passed
+EUPE-LoRA wrapper check:
+  frozen output shape: (1, 257, 192), requires_grad=False
+  LoRA-active output shape: (1, 257, 192), requires_grad=True
+  LoRA grads present, EUPE base grads absent
+
+2-epoch schedule smoke, with wm.lora.start_epoch=1:
+  epoch=1/2 active=False
+  epoch=2/2 active=True
+  fit/loss epoch1 smoke step: 0.15251
+  fit/loss epoch2 smoke step: 0.15702
+  validate/loss final: 0.13220
+```
+
+Formal run:
+
+```text
+tmux session: wt_v23_train
+active tmux window: log
+run id: wt-v23-eupe-frozen5-lora5-pusht-10ep-wandb
+W&B: https://wandb.ai/edward20121127/lewm/runs/wt-v23-eupe-frozen5-lora5-pusht-10ep-wandb
+log: /workspace/stable_worldmodel/wt-v23-eupe-frozen5-lora5-pusht-10ep-wandb.log
+
+startup:
+  epoch=1/10 active=False start_epoch=5 lora_params=12288
+  validate/loss: 0.21458
+  validate/structured_pred_loss: 0.14249
+  validate/sigreg_loss: 0.07208
+  validate/nonfinite_any_loss_metric: 0.0
+
+early train:
+  step 100: loss=0.19813 structured=0.1285 sigreg=0.06965 samples/s=303.4
+  step 200: loss=0.17103 structured=0.09943 sigreg=0.07160 samples/s=259.1
+  step 300: loss=0.16786 structured=0.1036 sigreg=0.06426 samples/s=292.4
+  grad clipping: off
+```
+
+Note:
+
+```text
+The first backward pass reports LoRA parameters as unused. This is expected for
+epochs 1-5 because the schedule intentionally keeps LoRA inactive while EUPE is
+frozen. The run is single-GPU and continues normally.
+```
+
+## 2026-05-03 19:48 UTC - WT-LeWM v2.3 Concept-Query Transformer Adaptor
+
+Stopped the previous v2.3 frozen5/LoRA5 run and updated the model according to
+`docs/wt_lewm_v2_3_eupe_vitt16_plan.md`, ignoring the document's staged
+experiment schedule as requested. The training schedule remains one 10-epoch run:
+first 5 epochs frozen EUPE, last 5 epochs EUPE LoRA active.
+
+Implementation:
+
+```text
+- Added ConceptQueryTransformerAdaptor:
+  - EUPE cls/patch tokens -> world dim 192
+  - sequence = [global token, 7 concept query tokens, 256 patch tokens]
+  - 6 non-causal transformer layers, 6 heads, dim_head=32
+  - residual adaptor with tanh(res_scale), init 0.1
+  - orthogonal concept query initialization, concept_init_scale=1.0
+- JointAdaptiveWTJEPA.encode now uses:
+  global_init, patch_features, concept_seeds = adaptor(raw_cls, raw_patches)
+  slots = slot_tokenizer(patch_features, init_slots=concept_seeds)
+- AdaptiveTemporalSlotTokenizer now supports external image-conditioned init slots.
+  external_init_mix=0.5 carries the previous slot and mixes in the new concept seed.
+- Shared concept query parameter is used as slot identity embedding for tokenizer,
+  decoder, predictor, and gate-related paths.
+- Added adaptor/concept diagnostics:
+  adaptor_res_scale_metric
+  adaptor_output_norm_mean/std_metric
+  raw_eupe_to_adapted_cosine_metric
+  patch_feature_drift_metric
+  concept_seed_norm_mean/std_metric
+  concept_seed_cosine_offdiag_mean/max_metric
+```
+
+Verification:
+
+```text
+py_compile train.py module.py jepa.py: passed
+git diff --check: passed
+
+Adaptor unit check:
+  global_init: (2, 192)
+  patch_features: (2, 256, 192)
+  concept_seeds: (2, 7, 192)
+  tokenizer with init_slots: passed
+  concept query grads: present
+  adaptor res_scale grad: present
+
+Concept seed init:
+  before orthogonal init: offdiag cosine mean ~0.95
+  after orthogonal init unit check: offdiag cosine mean ~0.27, max ~0.42
+  full EUPE smoke batch: offdiag cosine mean ~0.59, max ~0.64
+```
+
+Smoke run:
+
+```text
+command: wt_lewm_v2_3, 2 epochs, 1 train batch/epoch, 1 val batch/epoch,
+         batch_size=2, wandb disabled, wm.lora.start_epoch=1
+result: passed
+LoRA schedule smoke:
+  epoch=1/2 active=False
+  epoch=2/2 active=True
+fit/loss epoch1 smoke step: 0.16453
+fit/loss epoch2 smoke step: 0.17123
+final validate/loss: 0.13997
+```
+
+Formal run:
+
+```text
+tmux session: wt_v23_train
+active tmux window: log
+run id: wt-v23-cq-adaptor-frozen5-lora5-pusht-10ep-wandb
+W&B: https://wandb.ai/edward20121127/lewm/runs/wt-v23-cq-adaptor-frozen5-lora5-pusht-10ep-wandb
+log: /workspace/stable_worldmodel/wt-v23-cq-adaptor-frozen5-lora5-pusht-10ep-wandb.log
+
+startup:
+  epoch=1/10 active=False start_epoch=5 lora_params=12288
+  adaptor trainable params: 2,792,449
+  validate/loss: 0.21515
+  validate/nonfinite_any_loss_metric: 0.0
+  validate/adaptor_res_scale_metric: 0.099668
+  validate/concept_seed_cosine_offdiag_mean_metric: 0.59766
+
+early train:
+  step 100: loss=0.21038 structured=0.1407 sigreg=0.06969 samples/s=239.2
+  grad step 100: grad_norm=0.56365, clipping=off
+```
+
+Conclusion:
+
+```text
+The new v2.3 model now follows the planned Concept-Query Transformer Adaptor
+interface instead of the shallow MLP adaptor. Training is healthy at startup.
+The concept seed cosine is much better than the collapsed initialization, but
+still high enough that it should be monitored during the first epochs.
+```
