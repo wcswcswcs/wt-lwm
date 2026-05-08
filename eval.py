@@ -18,9 +18,9 @@ def img_transform(cfg):
     transform = transforms.Compose(
         [
             transforms.ToImage(),
+            transforms.Resize((cfg.eval.img_size, cfg.eval.img_size), antialias=True),
             transforms.ToDtype(torch.float32, scale=True),
             transforms.Normalize(**spt.data.dataset_stats.ImageNet),
-            transforms.Resize(size=cfg.eval.img_size),
         ]
     )
     return transform

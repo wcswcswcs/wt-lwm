@@ -1,0 +1,239 @@
+defaults:
+  - _self_
+  - data: pusht
+
+output_model_name: wt_lewm_v2_5_3_content_decoder_p14_vit12_pusht
+subdir: ${hydra:job.id}
+
+num_workers: 6
+train_split: 0.9
+seed: 3584
+img_size: 224
+patch_size: 14
+encoder_scale: tiny
+encoder:
+  num_hidden_layers: 12
+dump_object: True
+
+trainer:
+  max_epochs: 10
+  devices: auto
+  accelerator: gpu
+  precision: bf16
+  gradient_clip_val: null
+  gradient_clip_algorithm: norm
+  log_every_n_steps: 50
+  enable_progress_bar: True
+
+console_log:
+  enabled: True
+  train_every_n_steps: 100
+  val_every_n_steps: 20
+  log_to_wandb: True
+
+diagnostics:
+  train_every_n_steps: 100
+
+metric_logging:
+  train_loss_every_n_steps: 10
+  train_metric_every_n_steps: 100
+
+grad_control:
+  enabled: True
+  max_norm: null
+  log_every_n_steps: 100
+  log_to_wandb: True
+
+nonfinite_monitor:
+  enabled: True
+  skip_update: True
+  fail_fast: False
+
+eval_visualization:
+  enabled: True
+  every_n_epochs: 1
+  max_batches: 1
+  max_samples: 1
+  log_to_wandb: True
+  include_sanity: False
+  save_dir: visualizations
+  wandb_step: null
+  run_only: False
+  ckpt_path: null
+
+loader:
+  batch_size: 128
+  num_workers: ${num_workers}
+  persistent_workers: True
+  prefetch_factor: 3
+  pin_memory: True
+
+optimizer:
+  type: AdamW
+  lr: 5e-5
+  decoder_lr: 1e-4
+  weight_decay: 1e-3
+
+wandb:
+  enabled: True
+  config:
+    entity: edward20121127
+    project: lewm
+    name: ${output_model_name}
+    id: ${subdir}
+    resume: allow
+    log_model: False
+
+wm:
+  type: wt_lewm_v2_5_3_attributable
+  representation: no_global_content_bound_shared_responsibility_attributable_tokens
+  history_size: 3
+  num_preds: 1
+  embed_dim: 192
+  slot_dim: 192
+  num_spatial_tokens: 8
+  num_object_slots: 8
+  num_register_slots: 0
+  target_assignment_stopgrad: True
+  spatial_only_prediction: True
+  disable_global_token_training: True
+  encoder_gradient_checkpointing: False
+  patch_basis:
+    mode: ema_adaptor
+    ema_tau: 0.996
+    log_every_n_steps: 1000
+    adaptor_depth: 0
+    adaptor_heads: 6
+    dim_head: 32
+    adaptor_mlp_ratio: 4.0
+    dropout: 0.0
+    emb_dropout: 0.0
+    residual_scale_init: 0.1
+  patch_target:
+    mode: ema_adaptor
+    ema_tau: 0.996
+    log_every_n_steps: 1000
+  attribution:
+    assignment: balanced_softmax
+    global_temperature: 1.0
+    spatial_temperature: 1.0
+    lambda_cls: 0.0
+    pos_strength: 1.0
+    value_pos_strength: 0.25
+    attr_logit_scale_init: 2.5
+    attr_logit_scale_max: 4.0
+    attr_logit_warmup_steps: 50000
+    token_id_strength: 0.05
+    anchor:
+      enabled: True
+      layout: grid_2x4
+      lambda_max: 2.0
+      lambda_min: 0.75
+      decay_steps: 50000
+      sigma_init: 0.45
+      trainable_centers: False
+      trainable_sigma: False
+    global:
+      logit_scale_init: 0.1
+      logit_scale_max: 1.0
+      warmup_steps: 20000
+  decoder:
+    type: attribution_decoder
+    hidden_dim: 192
+    global_bias_scale: 0.0
+    use_global_context: False
+    position_strength: 0.75
+    token_id_strength: 0.0
+    mask_source: assignment
+    mask_eps: 1e-6
+    use_checkpoint: False
+    content_residual_enabled: True
+    content_residual_scale_init: 0.5
+    content_residual_trainable_scale: True
+  patch_local:
+    enabled: True
+    local_grid: 2
+    hidden_dim: 192
+  predictor_token_id_strength: 0.5
+  spatial_cost_weight: 0.03
+  planning_cost_mode: spatial
+
+predictor:
+  depth: 1
+  heads: 8
+  mlp_dim: 384
+  dim_head: 64
+  dropout: 0.1
+  emb_dropout: 0.0
+
+loss:
+  global_next:
+    weight: 0.0
+  spatial_next:
+    weight: 1.
+  patch_next:
+    weight: 0.25
+  patch_current:
+    weight: 0.0
+  patch_tf_next:
+    weight: 0.0
+  delta_patch:
+    weight: 0.0
+  patch_responsibility:
+    enabled: True
+    eps: 1e-6
+  patch_local:
+    weight: 5.0
+    local_grid: 2
+  adaptive:
+    count_weight: 0.0
+    dup_weight: 0.0
+    gate_next_weight: 0.0
+    dup_cos_rho: 0.5
+  slot_budget:
+    weight: 0.0
+    k_min: 2
+    k_max: 8
+  decoder_shortcut:
+    weight: 0.5
+    margin: 0.05
+    train_every_n_steps: 20
+    eval: True
+    detach_inputs: True
+  attr_reg:
+    sharp_weight: 0.0
+    entropy_band_weight: 0.02
+    overlap_weight: 0.05
+    area_weight: 0.12
+    proto_weight: 0.01
+    token_decorr_weight: 0.05
+    token_decorr_rho: 0.3
+    anchor_weight: 0.02
+    anchor_prior_sigma: 0.25
+    pi_min: 0.025
+    pi_max: 0.45
+    entropy_min: 0.20
+    entropy_max: 1.25
+    dead_pi_threshold: 0.01
+    dominant_pi_threshold: 0.50
+  patch_focal:
+    mode: additive
+    alpha_chg: 2.0
+    alpha_hard: 0.5
+    alpha_rarity: 1.0
+    gamma_chg: 1.0
+    gamma_hard: 1.0
+    gamma_rarity: 1.0
+    w_max: 5.0
+    cosine_weight: 0.5
+  sigreg:
+    global_weight: 0.0
+    spatial_weight: 0.09
+    patch_target_weight: 0.0
+    patch_recon_weight: 0.0
+    patch_stat_weight: 0.0
+    patch_num_patches: 16
+    joint_weight: 0.0
+    kwargs:
+      knots: 17
+      num_proj: 64

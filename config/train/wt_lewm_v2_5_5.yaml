@@ -1,0 +1,28 @@
+defaults:
+  - wt_lewm_v2_5_4
+  - _self_
+
+output_model_name: wt_lewm_v2_5_5_patch_target_health_p14_vit12_pusht
+
+wm:
+  type: wt_lewm_v2_5_5_attributable
+  representation: residual_patch_dynamics_with_patch_target_health
+
+loss:
+  patch_local:
+    weight: 0.0
+    local_grid: 2
+  patch_target_health:
+    enabled: True
+    residual_sig_weight: 0.005
+    spatial_var_weight: 0.05
+    dim_var_weight: 0.05
+    local_weight: 5.0
+    spatial_std_floor: 0.25
+    dim_std_floor: 0.05
+    num_patches: 16
+    near_constant_threshold: 0.02
+  sigreg:
+    patch_target_weight: 0.0
+    patch_recon_weight: 0.0
+    patch_stat_weight: 0.0

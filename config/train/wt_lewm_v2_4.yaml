@@ -1,0 +1,194 @@
+defaults:
+  - _self_
+  - data: pusht
+
+output_model_name: wt_lewm_v2_4_query_dynamics_sep_rope_sigreg
+subdir: ${hydra:job.id}
+
+num_workers: 6
+train_split: 0.9
+seed: 3072
+img_size: 224
+patch_size: 14
+encoder_scale: tiny
+dump_object: True
+
+trainer:
+  max_epochs: 10
+  devices: auto
+  accelerator: gpu
+  precision: bf16
+  gradient_clip_val: null
+  gradient_clip_algorithm: norm
+  log_every_n_steps: 50
+  enable_progress_bar: True
+
+console_log:
+  enabled: True
+  train_every_n_steps: 100
+  val_every_n_steps: 20
+  log_to_wandb: True
+
+grad_control:
+  enabled: True
+  max_norm: null
+  log_every_n_steps: 100
+  log_to_wandb: True
+
+nonfinite_monitor:
+  enabled: True
+  skip_update: True
+  fail_fast: False
+
+eval_visualization:
+  enabled: True
+  every_n_epochs: 1
+  max_batches: 1
+  max_samples: 1
+  log_to_wandb: True
+  include_sanity: False
+  save_dir: visualizations
+  wandb_step: null
+  run_only: False
+  ckpt_path: null
+
+loader:
+  batch_size: 128
+  num_workers: ${num_workers}
+  persistent_workers: True
+  prefetch_factor: 3
+  pin_memory: True
+
+optimizer:
+  type: AdamW
+  lr: 5e-5
+  weight_decay: 1e-3
+
+wandb:
+  enabled: True
+  config:
+    entity: lewm
+    project: lewm
+    name: ${output_model_name}
+    id: ${subdir}
+    resume: allow
+    log_model: False
+
+wm:
+  type: wt_lewm_v2_4
+  representation: qformer
+  history_size: 3
+  num_preds: 1
+  embed_dim: 192
+  slot_dim: 192
+  num_queries: 8
+  num_object_slots: 8
+  num_register_slots: 0
+  global_fuse_queries: False
+  adaptor:
+    type: concept_query_transformer
+    depth: 6
+    heads: 6
+    dim_head: 32
+    mlp_ratio: 4.0
+    dropout: 0.0
+    emb_dropout: 0.0
+    residual_scale_init: 0.1
+    concept_init_scale: 1.0
+    use_concept_queries: True
+  patch_target:
+    mode: ema_adaptor
+    ema_tau: 0.996
+    log_every_n_steps: 1000
+  qformer:
+    assignment_temperature: 1.0
+    refine_queries: False
+  decoder:
+    type: patch_query_cross_attention
+    depth: 1
+    heads: 6
+    dim_head: 32
+    hidden_dim: 512
+    dropout: 0.0
+    include_global: False
+    global_context_scale: 0.0
+    query_residual_scale: 0.0
+    learned_patch_queries: False
+    patch_pos_strength: 1.0
+    use_rope: True
+    rope_base: 10000.0
+    learned_query_positions: True
+    slot_id_strength: 0.0
+  slot_hard_gate: False
+  slot_id_strength: 0.5
+  decoder_slot_id_strength: 0.5
+  predictor_slot_id_strength: 0.5
+  min_gate: 0.0
+  slot_cost_weight: 0.03
+  planning_slot_cost_mode: same_index
+  planning_cost_mode: global_slot
+
+predictor:
+  depth: 4
+  heads: 8
+  mlp_dim: 1024
+  dim_head: 64
+  dropout: 0.1
+  emb_dropout: 0.0
+
+loss:
+  global_next:
+    weight: 1.0
+  slot_next:
+    weight: 0.1
+  slot_chamfer:
+    weight: 0.0
+  patch_current:
+    weight: 0.3
+  patch_tf_next:
+    weight: 0.3
+  patch_next:
+    weight: 0.3
+  raw_patch_current:
+    weight: 0.0
+  raw_patch_next:
+    weight: 0.0
+  delta_patch:
+    weight: 0.05
+  adaptive:
+    count_weight: 0.0
+    dup_weight: 0.0
+    gate_next_weight: 0.0
+    dup_cos_rho: 0.5
+  slot_budget:
+    weight: 0.0
+    k_min: 2
+    k_max: 8
+  decoder_shortcut:
+    weight: 0.05
+    margin: 0.05
+    train_every_n_steps: 100
+    eval: True
+  patch_focal:
+    mode: additive
+    alpha_chg: 2.0
+    alpha_hard: 1.0
+    alpha_rarity: 1.0
+    gamma_chg: 1.0
+    gamma_hard: 1.0
+    gamma_rarity: 1.0
+    w_max: 8.0
+    cosine_weight: 0.5
+  sigreg:
+    global_weight: 0.0015
+    slot_weight: 0.0005
+    patch_target_weight: 0.00005
+    patch_recon_weight: 0.0001
+    patch_stat_weight: 0.01
+    patch_num_patches: 16
+    slot_active_threshold: 0.2
+    slot_min_active_samples: 32
+    joint_weight: 0.0
+    kwargs:
+      knots: 17
+      num_proj: 512

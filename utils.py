@@ -7,13 +7,15 @@ from torchvision.transforms import v2 as tv_transforms
 
 def get_img_preprocessor(source: str, target: str, img_size: int = 224):
     imagenet_stats = dt.dataset_stats.ImageNet
-    to_image = dt.transforms.ToImage(**imagenet_stats, source=source, target=target)
-    resize = dt.transforms.WrapTorchTransform(
-        tv_transforms.Resize(size=img_size),
-        source=target,
-        target=target,
+    eupe_transform = tv_transforms.Compose(
+        [
+            tv_transforms.ToImage(),
+            tv_transforms.Resize((img_size, img_size), antialias=True),
+            tv_transforms.ToDtype(torch.float32, scale=True),
+            tv_transforms.Normalize(**imagenet_stats),
+        ]
     )
-    return dt.transforms.Compose(to_image, resize)
+    return dt.transforms.WrapTorchTransform(eupe_transform, source=source, target=target)
 
 
 def get_column_normalizer(dataset, source: str, target: str):

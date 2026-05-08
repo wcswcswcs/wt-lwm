@@ -575,9 +575,13 @@ class JointAdaptiveWTJEPA(nn.Module):
         projector=None,
         patch_projector=None,
         adaptor=None,
+        ema_adaptor=None,
+        patch_target_mode="online",
+        patch_target_ema_tau=0.996,
         num_object_slots=3,
         num_register_slots=1,
         slot_cost_weight=0.03,
+        fuse_global_with_slots=True,
     ):
         super().__init__()
         self.encoder = encoder
@@ -588,10 +592,19 @@ class JointAdaptiveWTJEPA(nn.Module):
         self.projector = projector or nn.Identity()
         self.patch_projector = patch_projector or nn.Identity()
         self.adaptor = adaptor
+        self.ema_adaptor = ema_adaptor
+        self.patch_target_mode = str(patch_target_mode)
+        self.patch_target_ema_tau = float(patch_target_ema_tau)
+        if self.ema_adaptor is not None:
+            self.ema_adaptor.eval()
+            for param in self.ema_adaptor.parameters():
+                param.requires_grad_(False)
         self.num_object_slots = num_object_slots
         self.num_register_slots = num_register_slots
         self.slot_cost_weight = slot_cost_weight
+        self.fuse_global_with_slots = bool(fuse_global_with_slots)
         self.decode_current = True
+        self.uses_gates = bool(getattr(slot_tokenizer, "uses_gates", True))
         object.__setattr__(
             self,
             "_slot_id_embedding_ref",
@@ -614,8 +627,16 @@ class JointAdaptiveWTJEPA(nn.Module):
             nn.GELU(),
             nn.Linear(slot_dim, 1),
         )
+        if not self.uses_gates:
+            for param in self.gate_predictor.parameters():
+                param.requires_grad_(False)
+        if not self.fuse_global_with_slots:
+            for param in self.global_fusion.parameters():
+                param.requires_grad_(False)
 
     def _fuse_global(self, cls_emb, slots, object_gate):
+        if not self.fuse_global_with_slots:
+            return cls_emb
         object_slots = slots[:, :, : self.num_object_slots]
         register_slots = slots[:, :, self.num_object_slots :]
         denom = object_gate.sum(dim=-1, keepdim=True).clamp_min(1e-6)
@@ -634,6 +655,17 @@ class JointAdaptiveWTJEPA(nn.Module):
             for k, v in info_dict.items()
         }
 
+    @torch.no_grad()
+    def update_patch_target_ema(self, tau=None):
+        if self.adaptor is None or self.ema_adaptor is None:
+            return
+        tau = self.patch_target_ema_tau if tau is None else float(tau)
+        for ema_param, param in zip(self.ema_adaptor.parameters(), self.adaptor.parameters()):
+            ema_param.data.mul_(tau).add_(param.data, alpha=1.0 - tau)
+        for ema_buffer, buffer in zip(self.ema_adaptor.buffers(), self.adaptor.buffers()):
+            ema_buffer.copy_(buffer)
+        self.ema_adaptor.eval()
+
     def encode(self, info):
         pixels = info["pixels"].float()
         b, t = pixels.shape[:2]
@@ -642,18 +674,19 @@ class JointAdaptiveWTJEPA(nn.Module):
         output = self.encoder(pixels_flat, interpolate_pos_encoding=True)
         hidden = output.last_hidden_state
         concept_seeds = None
+        raw_patch_features = hidden[:, 1:]
         if self.adaptor is None:
             cls_emb = self.projector(hidden[:, 0])
             cls_emb = rearrange(cls_emb, "(b t) d -> b t d", b=b, t=t)
 
-            patches = hidden[:, 1:]
+            patches = raw_patch_features
             patches = self.patch_projector(rearrange(patches, "bt n d -> (bt n) d"))
             patches = rearrange(patches, "(b t n) d -> b t n d", b=b, t=t, n=hidden.size(1) - 1)
             adaptor_metrics = {}
         else:
             global_flat, patches_flat, concept_flat, adaptor_metrics = self.adaptor(
                 hidden[:, 0],
-                hidden[:, 1:],
+                raw_patch_features,
             )
             cls_emb = rearrange(global_flat, "(b t) d -> b t d", b=b, t=t)
             patches = rearrange(
@@ -669,6 +702,20 @@ class JointAdaptiveWTJEPA(nn.Module):
                 t=t,
             )
 
+        target_patches = patches.detach()
+        if self.adaptor is not None and self.ema_adaptor is not None:
+            with torch.no_grad():
+                _, target_patches_flat, _, _ = self.ema_adaptor(
+                    hidden[:, 0],
+                    raw_patch_features,
+                )
+                target_patches = rearrange(
+                    target_patches_flat,
+                    "(b t) n d -> b t n d",
+                    b=b,
+                    t=t,
+                )
+
         slots, assignment, gate_prob, gate_hard, gate_logits = self.slot_tokenizer(
             patches,
             init_slots=concept_seeds,
@@ -676,6 +723,30 @@ class JointAdaptiveWTJEPA(nn.Module):
         global_emb = self._fuse_global(cls_emb, slots, gate_hard)
 
         info["patch_features"] = patches
+        info["online_patch_features"] = patches
+        info["target_patch_features"] = target_patches
+        info["ema_patch_features"] = target_patches
+        info["raw_patch_features"] = rearrange(
+            raw_patch_features,
+            "(b t) n d -> b t n d",
+            b=b,
+            t=t,
+        )
+        with torch.no_grad():
+            online_patch = patches.detach().float()
+            target_patch = target_patches.detach().float()
+            info["online_to_target_patch_mse_metric"] = (
+                online_patch - target_patch
+            ).pow(2).mean()
+            info["online_to_target_patch_cosine_metric"] = F.cosine_similarity(
+                online_patch,
+                target_patch,
+                dim=-1,
+            ).mean()
+            info["online_patch_norm_mean_metric"] = online_patch.norm(dim=-1).mean()
+            info["online_patch_norm_std_metric"] = online_patch.norm(dim=-1).std()
+            info["target_patch_norm_mean_metric"] = target_patch.norm(dim=-1).mean()
+            info["target_patch_norm_std_metric"] = target_patch.norm(dim=-1).std()
         if concept_seeds is not None:
             info["concept_seeds"] = concept_seeds
             seed = concept_seeds.float()
@@ -699,9 +770,11 @@ class JointAdaptiveWTJEPA(nn.Module):
         info["active_gate_logits"] = gate_logits
         info["assignment"] = assignment
         if self.decode_current:
-            recon, delta_recon, recon_masks = self.slot_decoder(global_emb, slots, gate_hard)
+            recon, delta_recon, raw_recon, recon_masks = self.slot_decoder(global_emb, slots, gate_hard)
             info["slot_recon"] = recon
             info["slot_delta_recon"] = delta_recon
+            if raw_recon is not None:
+                info["slot_raw_recon"] = raw_recon
             info["slot_recon_masks"] = recon_masks
         if global_emb.size(-1) != slots.size(-1):
             raise ValueError(
@@ -718,6 +791,9 @@ class JointAdaptiveWTJEPA(nn.Module):
         return self.predictor(emb, act_emb)
 
     def predict_gate_logits(self, pred_emb):
+        if not self.uses_gates:
+            shape = (*pred_emb.shape[:-2], self.num_object_slots)
+            return pred_emb.new_zeros(shape)
         object_slots = pred_emb[..., 1 : 1 + self.num_object_slots, :]
         slot_id_embedding = getattr(self, "_slot_id_embedding_ref", None)
         if slot_id_embedding is None:
@@ -734,6 +810,9 @@ class JointAdaptiveWTJEPA(nn.Module):
         return self.gate_predictor(gate_input).squeeze(-1)
 
     def predict_gate(self, pred_emb):
+        if not self.uses_gates:
+            shape = (*pred_emb.shape[:-2], self.num_object_slots)
+            return pred_emb.new_ones(shape)
         raw = torch.sigmoid(self.predict_gate_logits(pred_emb))
         return self.min_gate + (1.0 - 2.0 * self.min_gate) * raw
 
@@ -846,5 +925,278 @@ class JointAdaptiveWTJEPA(nn.Module):
 
         info_dict["goal_emb"] = goal["emb"]
         info_dict["goal_active_gate_prob"] = goal.get("active_gate_prob")
+        info_dict = self.rollout(info_dict, action_candidates)
+        return self.criterion(info_dict)
+
+
+class AttributableWTJEPA(nn.Module):
+    """WT-LeWM v2.5 with attributable predictive global/spatial tokens."""
+
+    def __init__(
+        self,
+        *,
+        encoder,
+        predictor,
+        action_encoder,
+        patch_basis_adaptor,
+        tokenizer,
+        attribution_decoder,
+        ema_adaptor=None,
+        patch_local_head=None,
+        patch_target_ema_tau=0.996,
+        num_spatial_tokens=8,
+        spatial_cost_weight=0.03,
+    ):
+        super().__init__()
+        self.encoder = encoder
+        self.predictor = predictor
+        self.action_encoder = action_encoder
+        self.adaptor = patch_basis_adaptor
+        self.ema_adaptor = ema_adaptor
+        self.patch_local_head = patch_local_head
+        self.tokenizer = tokenizer
+        self.attribution_decoder = attribution_decoder
+        self.slot_decoder = attribution_decoder
+        self.patch_target_ema_tau = float(patch_target_ema_tau)
+        self.num_spatial_tokens = int(num_spatial_tokens)
+        self.num_object_slots = self.num_spatial_tokens
+        self.num_register_slots = 0
+        self.spatial_cost_weight = float(spatial_cost_weight)
+        self.slot_cost_weight = float(spatial_cost_weight)
+        self.decode_current = True
+        self.collect_diagnostics = True
+        self.global_step = 0
+        self.uses_gates = False
+        self.min_gate = 0.0
+        if self.ema_adaptor is not None:
+            self.ema_adaptor.eval()
+            for param in self.ema_adaptor.parameters():
+                param.requires_grad_(False)
+
+    @torch.no_grad()
+    def update_patch_target_ema(self, tau=None):
+        if self.adaptor is None or self.ema_adaptor is None:
+            return
+        tau = self.patch_target_ema_tau if tau is None else float(tau)
+        for ema_param, param in zip(self.ema_adaptor.parameters(), self.adaptor.parameters()):
+            ema_param.data.mul_(tau).add_(param.data, alpha=1.0 - tau)
+        for ema_buffer, buffer in zip(self.ema_adaptor.buffers(), self.adaptor.buffers()):
+            ema_buffer.copy_(buffer)
+        self.ema_adaptor.eval()
+
+    def encode(self, info):
+        pixels = info["pixels"].float()
+        b, t = pixels.shape[:2]
+        pixels_flat = rearrange(pixels, "b t ... -> (b t) ...")
+
+        output = self.encoder(pixels_flat, interpolate_pos_encoding=True)
+        hidden = output.last_hidden_state
+        raw_cls = hidden[:, 0]
+        raw_patch_features = hidden[:, 1:]
+        collect_diagnostics = bool(getattr(self, "collect_diagnostics", True))
+        global_ctx_flat, patches_flat, adaptor_metrics = self.adaptor(
+            raw_cls,
+            raw_patch_features,
+            return_diagnostics=collect_diagnostics,
+        )
+        global_ctx = rearrange(global_ctx_flat, "(b t) d -> b t d", b=b, t=t)
+        patches = rearrange(patches_flat, "(b t) n d -> b t n d", b=b, t=t)
+
+        target_patches = patches.detach()
+        if self.ema_adaptor is not None:
+            with torch.no_grad():
+                _, target_flat, _ = self.ema_adaptor(
+                    raw_cls,
+                    raw_patch_features,
+                    return_diagnostics=False,
+                )
+                target_patches = rearrange(target_flat, "(b t) n d -> b t n d", b=b, t=t)
+
+        global_emb, spatial_emb, global_attr, spatial_attr, token_aux = self.tokenizer(
+            patches,
+            cls_context=global_ctx,
+            global_step=getattr(self, "global_step", None),
+        )
+        assignment = rearrange(spatial_attr, "b t k n -> b t n k")
+        gate = torch.ones(
+            b,
+            t,
+            self.num_spatial_tokens,
+            device=patches.device,
+            dtype=patches.dtype,
+        )
+        gate_logits = torch.zeros_like(gate)
+
+        info["patch_features"] = patches
+        info["online_patch_features"] = patches
+        info["target_patch_features"] = target_patches
+        info["ema_patch_features"] = target_patches
+        info["raw_patch_features"] = rearrange(raw_patch_features, "(b t) n d -> b t n d", b=b, t=t)
+        info["global_context"] = global_ctx
+        info["global_emb"] = global_emb
+        info["spatial_emb"] = spatial_emb
+        info["slot_emb"] = spatial_emb
+        info["object_slot_emb"] = spatial_emb
+        info["register_slot_emb"] = spatial_emb[:, :, :0]
+        info["global_attr"] = global_attr
+        info["spatial_attr"] = spatial_attr
+        info["assignment"] = assignment
+        info["active_gate"] = gate
+        info["active_gate_prob"] = gate
+        info["active_gate_logits"] = gate_logits
+        if isinstance(token_aux, dict):
+            for key, value in token_aux.items():
+                info[key] = value
+        elif token_aux is not None:
+            info["token_contributions"] = token_aux
+
+        if collect_diagnostics:
+            with torch.no_grad():
+                online_patch = patches.detach().float()
+                target_patch = target_patches.detach().float()
+                info["online_to_target_patch_mse_metric"] = (online_patch - target_patch).pow(2).mean()
+                info["online_to_target_patch_cosine_metric"] = F.cosine_similarity(
+                    online_patch,
+                    target_patch,
+                    dim=-1,
+                ).mean()
+                info["online_patch_norm_mean_metric"] = online_patch.norm(dim=-1).mean()
+                info["online_patch_norm_std_metric"] = online_patch.norm(dim=-1).std()
+                info["target_patch_norm_mean_metric"] = target_patch.norm(dim=-1).mean()
+                info["target_patch_norm_std_metric"] = target_patch.norm(dim=-1).std()
+                spatial_unit = F.normalize(spatial_emb.detach().float(), dim=-1)
+                spatial_cos = torch.einsum("btkd,btld->btkl", spatial_unit, spatial_unit)
+                eye = torch.eye(spatial_cos.size(-1), device=spatial_cos.device, dtype=torch.bool)
+                offdiag = spatial_cos[..., ~eye]
+                info["spatial_token_cosine_offdiag_mean_metric"] = offdiag.mean()
+                info["spatial_token_cosine_offdiag_max_metric"] = offdiag.max()
+                if "spatial_content_emb" in info:
+                    content_unit = F.normalize(info["spatial_content_emb"].detach().float(), dim=-1)
+                    content_cos = torch.einsum("btkd,btld->btkl", content_unit, content_unit)
+                    content_offdiag = content_cos[..., ~eye]
+                    info["spatial_content_token_cosine_offdiag_mean_metric"] = content_offdiag.mean()
+                    info["spatial_content_token_cosine_offdiag_max_metric"] = content_offdiag.max()
+                info["spatial_attr_area_min_metric"] = spatial_attr.detach().float().mean(dim=-1).amin()
+                info["spatial_attr_area_max_metric"] = spatial_attr.detach().float().mean(dim=-1).amax()
+            info.update(adaptor_metrics)
+
+        if self.decode_current:
+            decoder_kwargs = {}
+            if getattr(self.attribution_decoder, "requires_current_patches", False):
+                decoder_kwargs["current_patches"] = target_patches.detach()
+            recon, masks, contrib = self.attribution_decoder(
+                global_emb,
+                spatial_emb,
+                assignment=assignment,
+                **decoder_kwargs,
+            )
+            info["slot_recon"] = recon
+            info["slot_delta_recon"] = torch.zeros_like(recon)
+            info["slot_recon_masks"] = masks
+            info["attribution_decoder_masks"] = masks
+            if contrib is not None:
+                info["decoder_contributions"] = contrib
+
+        info["emb"] = torch.cat([global_emb[:, :, None], spatial_emb], dim=2)
+        if "action" in info:
+            info["act_emb"] = self.action_encoder(info["action"])
+        return info
+
+    def predict(self, emb, act_emb):
+        return self.predictor(emb, act_emb)
+
+    def decode_tokens(self, emb, assignment=None, current_patches=None):
+        if emb.size(-2) == self.num_spatial_tokens:
+            spatial_tokens = emb
+            global_token = emb.new_zeros(*emb.shape[:2], emb.size(-1))
+        elif emb.size(-2) == self.num_spatial_tokens + 1:
+            global_token = emb[:, :, 0]
+            spatial_tokens = emb[:, :, 1:]
+        else:
+            raise ValueError(
+                f"Expected {self.num_spatial_tokens} spatial tokens or global + "
+                f"{self.num_spatial_tokens} spatial tokens, got {emb.size(-2)}."
+            )
+        decoder_kwargs = {}
+        if getattr(self.attribution_decoder, "requires_current_patches", False):
+            decoder_kwargs["current_patches"] = current_patches
+        return self.attribution_decoder(
+            global_token,
+            spatial_tokens,
+            assignment=assignment,
+            **decoder_kwargs,
+        )
+
+    def predict_gate_logits(self, pred_emb):
+        return pred_emb.new_zeros((*pred_emb.shape[:-2], self.num_spatial_tokens))
+
+    def predict_gate(self, pred_emb):
+        return pred_emb.new_ones((*pred_emb.shape[:-2], self.num_spatial_tokens))
+
+    def rollout(self, info, action_sequence, history_size: int = 3):
+        assert "pixels" in info, "pixels not in info_dict"
+        H = info["pixels"].size(2)
+        B, S, T = action_sequence.shape[:3]
+        act_0, act_future = torch.split(action_sequence, [H, T - H], dim=2)
+        info["action"] = act_0
+        n_steps = T - H
+
+        _init = {k: v[:, 0] for k, v in info.items() if torch.is_tensor(v)}
+        _init = self.encode(_init)
+        emb = _init["emb"].unsqueeze(1).expand(B, S, -1, -1, -1)
+        emb = rearrange(emb, "b s ... -> (b s) ...").clone()
+        act = rearrange(act_0, "b s ... -> (b s) ...")
+        act_future = rearrange(act_future, "b s ... -> (b s) ...")
+
+        HS = history_size
+        for _ in range(n_steps):
+            act_emb = self.action_encoder(act)
+            pred_emb = self.predict(emb[:, -HS:], act_emb[:, -HS:])[:, -1:]
+            emb = torch.cat([emb, pred_emb], dim=1)
+            act = torch.cat([act, act_future[:, :1]], dim=1)
+            act_future = act_future[:, 1:]
+
+        info["predicted_emb"] = rearrange(emb, "(b s) ... -> b s ...", b=B, s=S)
+        return info
+
+    def criterion(self, info_dict: dict):
+        pred_final = info_dict["predicted_emb"][..., -1, :, :]
+        goal_emb = info_dict["goal_emb"][..., -1, :, :].detach()
+        global_cost = F.mse_loss(
+            pred_final[..., 0, :],
+            goal_emb[..., 0, :].expand_as(pred_final[..., 0, :]),
+            reduction="none",
+        ).sum(dim=-1)
+        pred_spatial = pred_final[..., 1 : 1 + self.num_spatial_tokens, :]
+        goal_spatial = goal_emb[..., 1 : 1 + self.num_spatial_tokens, :]
+        while goal_spatial.ndim < pred_spatial.ndim:
+            goal_spatial = goal_spatial.unsqueeze(1)
+        goal_spatial = goal_spatial.expand_as(pred_spatial)
+        spatial_cost = (pred_spatial.float() - goal_spatial.float()).pow(2).sum(dim=-1).mean(dim=-1)
+        mode = getattr(self, "planning_cost_mode", "global_spatial")
+        weight = getattr(self, "planning_spatial_cost_weight", self.spatial_cost_weight)
+        if mode in {"global", "global_only"}:
+            return global_cost
+        if mode in {"spatial", "spatial_only"}:
+            return weight * spatial_cost
+        return global_cost + weight * spatial_cost
+
+    def get_cost(self, info_dict: dict, action_candidates: torch.Tensor):
+        assert "goal" in info_dict, "goal not in info_dict"
+        device = next(self.parameters()).device
+        action_candidates = action_candidates.to(device)
+        for k in list(info_dict.keys()):
+            if torch.is_tensor(info_dict[k]):
+                info_dict[k] = info_dict[k].to(device)
+
+        goal = {k: v[:, 0] for k, v in info_dict.items() if torch.is_tensor(v)}
+        goal["pixels"] = goal["goal"]
+        for k in list(info_dict.keys()):
+            if k.startswith("goal_"):
+                goal[k[len("goal_") :]] = goal.pop(k)
+        if "action" in goal:
+            goal.pop("action")
+        goal = self.encode(goal)
+        info_dict["goal_emb"] = goal["emb"]
         info_dict = self.rollout(info_dict, action_candidates)
         return self.criterion(info_dict)

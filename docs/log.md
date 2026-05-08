@@ -3283,3 +3283,2898 @@ interface instead of the shallow MLP adaptor. Training is healthy at startup.
 The concept seed cosine is much better than the collapsed initialization, but
 still high enough that it should be monitored during the first epochs.
 ```
+
+### 2026-05-04 v2.3 EUPE feature diagnostic after pause
+
+Status:
+
+```text
+Paused training during epoch 3 after global_step ~= 52000.
+Latest complete model object checkpoint used for visualization:
+/workspace/stable_worldmodel/wt-v23-cq-adaptor-frozen5-lora5-pusht-10ep-wandb/wt_lewm_v2_3_cq_adaptor_frozen5_lora5_pusht_10ep_wandb_epoch_2_object.ckpt
+
+W&B run:
+https://wandb.ai/edward20121127/lewm/runs/wt-v23-cq-adaptor-frozen5-lora5-pusht-10ep-wandb
+
+Uploaded diagnostics at W&B step 52001:
+  diagnostics/eupe_adaptor_feature_panel_latest
+  diagnostics/eupe_adaptor_delta_panel_latest
+  diagnostics/concept_seed_cosine_latest
+```
+
+Local files:
+
+```text
+/workspace/stable_worldmodel/wt-v23-cq-adaptor-frozen5-lora5-pusht-10ep-wandb/eupe_feature_visualizations/epoch2_eupe_adaptor_feature_panel.png
+/workspace/stable_worldmodel/wt-v23-cq-adaptor-frozen5-lora5-pusht-10ep-wandb/eupe_feature_visualizations/epoch2_eupe_adaptor_delta_panel.png
+/workspace/stable_worldmodel/wt-v23-cq-adaptor-frozen5-lora5-pusht-10ep-wandb/eupe_feature_visualizations/epoch2_concept_seed_cosine.png
+/workspace/stable_worldmodel/wt-v23-cq-adaptor-frozen5-lora5-pusht-10ep-wandb/eupe_feature_visualizations/epoch2_eupe_feature_summary.txt
+```
+
+Key numbers:
+
+```text
+lora_active: False
+adaptor_res_scale_tanh: 0.29160
+raw_norm_mean/std: 10.92372 / 0.23863
+projected_norm_mean/std: 13.45859 / 0.10193
+adapted_norm_mean/std: 13.34343 / 0.28552
+adaptor_delta_norm_mean/std: 4.48360 / 0.00914
+adapted_projected_cosine_mean/min: 0.94420 / 0.94046
+concept_seed_cosine_offdiag_mean/max: 0.80556 / 0.95183
+slot_assignment_entropy_mean: 0.23476
+active_gate_prob_mean/min/max: 0.56487 / 0.12528 / 0.94437
+```
+
+Conclusion:
+
+```text
+Raw EUPE patch PCA still contains visible object structure, so the frozen EUPE
+frontend itself is not blank. However, after patch projection plus learned
+position embedding, and after the concept-query adaptor, the feature PCA is
+strongly dominated by smooth absolute-position structure. The adaptor residual
+is also spatially smooth and has very low norm variation across patches.
+
+The most concerning signal is concept_seed_cosine_offdiag_mean ~= 0.81 and max
+~= 0.95 at epoch 2. Concept seeds are highly similar, which weakens the intended
+slot identity separation. This can make v2.3 behave like a mostly positional
+patch feature target with weak concept separation, and may explain the observed
+"not quite right" behavior.
+```
+
+### 2026-05-04 v2.3 EUPE ViT-B feature diagnostic
+
+Change:
+
+```text
+Switched config/train/wt_lewm_v2_3.yaml from:
+  backbone: eupe_vitt16
+  weights: https://huggingface.co/facebook/EUPE-ViT-T/resolve/main/EUPE-ViT-T.pt
+
+to:
+  backbone: eupe_vitb16
+  weights: https://huggingface.co/facebook/EUPE-ViT-B/resolve/main/EUPE-ViT-B.pt
+```
+
+Notes:
+
+```text
+The EUPE repository's built-in dl.fbaipublicfiles.com ViT-B URL returned HTTP
+403 in this environment, so the official Hugging Face facebook/EUPE-ViT-B
+checkpoint was used instead. This was a visualization-only diagnostic. The
+v2.3 concept-query adaptor was newly initialized because the epoch 2 ViT-T
+checkpoint is not shape-compatible with ViT-B's 768-dim EUPE hidden state.
+```
+
+W&B:
+
+```text
+https://wandb.ai/edward20121127/lewm/runs/wt-v23-eupe-vitb16-feature-viz
+```
+
+Local files:
+
+```text
+/workspace/stable_worldmodel/wt-v23-eupe-vitb16-feature-viz/eupe_vitb16_init_adaptor_feature_panel.png
+/workspace/stable_worldmodel/wt-v23-eupe-vitb16-feature-viz/eupe_vitb16_init_adaptor_delta_panel.png
+/workspace/stable_worldmodel/wt-v23-eupe-vitb16-feature-viz/eupe_vitb16_init_concept_seed_cosine.png
+/workspace/stable_worldmodel/wt-v23-eupe-vitb16-feature-viz/eupe_vitb16_init_feature_summary.txt
+```
+
+Key numbers:
+
+```text
+backbone: eupe_vitb16
+hidden_dim/world_dim: 768 / 192
+adaptor_trained: False
+raw_norm_mean/std: 17.48000 / 0.72236
+projected_norm_mean/std: 13.85831 / 0.01957
+adapted_norm_mean/std: 14.87326 / 0.02707
+adaptor_delta_norm_mean/std: 1.38104 / ~0.0
+adapted_projected_cosine_mean/min: 0.99787 / 0.99763
+concept_seed_cosine_offdiag_mean/max: 0.61051 / 0.63194
+```
+
+Conclusion:
+
+```text
+Raw EUPE ViT-B patch PCA preserves clear object/background structure on the
+same validation sample. Compared with the trained ViT-T diagnostic, the raw
+feature map looks at least as usable as a patch target, and the raw norm has
+more spatial variation.
+
+The initial adaptor output is almost identical to projected+position features
+(cosine ~= 0.998) because the residual scale is still the initialization value
+and the adaptor is untrained. Therefore the position-dominated init adaptor PCA
+is not evidence against ViT-B; it only confirms that the adaptor must be trained
+before judging v2.3 slot behavior.
+
+The initial concept seed cosine off-diagonal mean is ~= 0.61, lower than the
+trained ViT-T epoch-2 value (~= 0.81), but these are not directly comparable
+because ViT-B here has not been trained yet.
+```
+
+### 2026-05-04 EUPE image transform check
+
+Question:
+
+```text
+Do training images use the same transform as the EUPE README example?
+```
+
+Finding:
+
+```text
+Before this change, training used:
+  ToImage -> ToDtype(float32, scale=True) -> ImageNet Normalize -> Resize(size=img_size)
+
+This was close but not exactly the EUPE README order. The project now uses the
+official order in both utils.py and eval.py:
+  ToImage -> Resize((img_size, img_size), antialias=True)
+  -> ToDtype(float32, scale=True) -> ImageNet Normalize
+```
+
+Smoke test:
+
+```text
+Transformed PushT sample shape: [4, 3, 256, 256]
+dtype: float32
+min/max/mean/std: -1.00479 / 2.64000 / 2.32385 / 0.42218
+```
+
+Re-run diagnostic:
+
+```text
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v23-eupe-vitb16-feature-viz
+
+Local files:
+/workspace/stable_worldmodel/wt-v23-eupe-vitb16-feature-viz/eupe_vitb16_exact_transform_init_adaptor_feature_panel.png
+/workspace/stable_worldmodel/wt-v23-eupe-vitb16-feature-viz/eupe_vitb16_exact_transform_init_adaptor_delta_panel.png
+/workspace/stable_worldmodel/wt-v23-eupe-vitb16-feature-viz/eupe_vitb16_exact_transform_init_concept_seed_cosine.png
+/workspace/stable_worldmodel/wt-v23-eupe-vitb16-feature-viz/eupe_vitb16_exact_transform_init_feature_summary.txt
+```
+
+Key numbers:
+
+```text
+raw_norm_mean/std: 17.47978 / 0.72048
+projected_norm_mean/std: 13.85806 / 0.02021
+adapted_norm_mean/std: 14.92664 / 0.02933
+adapted_projected_cosine_mean/min: 0.99815 / 0.99787
+concept_seed_cosine_offdiag_mean/max: 0.60294 / 0.65047
+```
+
+Conclusion:
+
+```text
+Exact EUPE preprocessing does not materially change the raw EUPE-B PCA on this
+PushT sample. The unsatisfying PCA view is therefore unlikely to be caused by a
+missing ImageNet normalization or resize order mismatch. The raw patch feature
+still carries object/background structure, but single-image PCA is dominated by
+large smooth spatial/background factors. The untrained adaptor remains almost
+identical to projected+position features, so trained-adaptor diagnostics are
+needed before judging v2.3 behavior.
+```
+
+### 2026-05-04 diffusion VAE image compression diagnostic
+
+Goal:
+
+```text
+Independent of v2.3, test a diffusion-model VAE as an image-to-feature-map
+compressor and visualize original image, latent feature map, reconstruction,
+and reconstruction error.
+```
+
+Implementation:
+
+```text
+Added scripts/visualize_diffusion_vae.py
+Model: stabilityai/sd-vae-ft-mse
+Library: diffusers AutoencoderKL
+Input preprocessing: uint8 RGB -> resize 256 -> float [0, 1] -> VAE range [-1, 1]
+Latent: posterior.mode() * scaling_factor
+Decode: vae.decode(latent / scaling_factor)
+```
+
+Environment note:
+
+```text
+diffusers 0.38.0 did not import with the current torch 2.4 build because of a
+custom-op schema issue. Downgraded to diffusers 0.32.2, which imports
+AutoencoderKL correctly in this environment.
+```
+
+Outputs:
+
+```text
+/workspace/stable_worldmodel/diffusion_vae_visualizations/sd_vae_ft_mse_pusht_original_latent_recon.png
+/workspace/stable_worldmodel/diffusion_vae_visualizations/sd_vae_ft_mse_pusht_summary.txt
+/workspace/stable_worldmodel/diffusion_vae_visualizations/sd_vae_ft_mse_pusht_tensors.pt
+```
+
+Key numbers:
+
+```text
+image_shape: (3, 3, 256, 256)
+latent_shape: (3, 4, 32, 32)
+scaling_factor: 0.18215
+frame 0 PSNR: 39.49 dB
+frame 2 PSNR: 39.24 dB
+frame 3 PSNR: 39.78 dB
+latent_mean/std: 0.62837 / 1.20021
+```
+
+Conclusion:
+
+```text
+The Stable Diffusion VAE reconstructs PushT frames cleanly while producing a
+compact 4-channel 32x32 latent feature map. The latent PCA and norm maps show
+clear foreground/object structure and are much easier to interpret than the
+raw EUPE patch PCA diagnostics. This diagnostic is independent of the current
+v2.3 model and can be used as a baseline for image-compression-style features.
+```
+
+### 2026-05-04 v2.3 EUPE ViT-B training start
+
+Status:
+
+```text
+Started a new v2.3 EUPE ViT-B training run. This is not a checkpoint resume
+from the previous ViT-T run, because the old ViT-T checkpoint is not
+shape-compatible with the current ViT-B backbone hidden dim.
+```
+
+Run:
+
+```text
+tmux session: wt_v23_vitb_train
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v23-eupe-vitb16-cq-adaptor-frozen5-lora5-pusht-10ep-wandb
+local log:
+/workspace/stable_worldmodel/wt-v23-eupe-vitb16-cq-adaptor-frozen5-lora5-pusht-10ep-wandb.log
+```
+
+Config highlights:
+
+```text
+backbone: eupe_vitb16
+weights: https://huggingface.co/facebook/EUPE-ViT-B/resolve/main/EUPE-ViT-B.pt
+image transform: EUPE order, resize before ImageNet normalize
+batch_size: 128
+max_epochs: 10
+LoRA schedule: frozen EUPE for epochs 1-5, LoRA from epoch 5
+grad clipping: off
+```
+
+Startup check:
+
+```text
+Model parameters: 117.95M total, 32.28M trainable at epoch 1
+Initial validation loss: 1.786
+Initial validation structured/sigreg split: 1.645 / 0.141
+First backward grad_norm: 6.94656
+Step 100:
+  loss=1.19882
+  structured=1.066
+  sigreg=0.1332
+  samples/s=132.8
+  grad_norm=5.28442
+```
+
+Conclusion:
+
+```text
+ViT-B batch_size=128 starts successfully without OOM on the 46GB GPU. Training
+is much slower than ViT-T but stable at startup.
+```
+
+### 2026-05-04 v2.3 ViT-T dual reconstruction head
+
+Status:
+
+```text
+Stopped the previous ViT-B experiment and switched v2.3 back to EUPE ViT-T.
+The slot-conditioned patch decoder now emits an extra reconstruction output:
+
+1. adaptor patch feature recon/delta, used by the existing patch_current and
+   patch_next objectives;
+2. raw EUPE patch feature recon, supervised by raw_patch_current/raw_patch_next.
+
+Because the decoder output shape changed, this run starts from scratch rather
+than resuming an older v2.3 checkpoint.
+```
+
+Code/config changes:
+
+```text
+module.py:
+  SlotConditionedPatchDecoder returns (recon, delta_recon, raw_recon, masks)
+  when aux_output_dim > 0.
+
+jepa.py:
+  JointAdaptiveWTJEPA.encode stores raw_patch_features from EUPE hidden[:, 1:]
+  before the adaptor, and stores slot_raw_recon when decode_current is enabled.
+
+train.py:
+  v2.2/v2.3 forward now logs and trains raw_patch_current_loss and
+  raw_patch_next_loss, and monitors their nonfinite status.
+
+config/train/wt_lewm_v2_3.yaml:
+  backbone: eupe_vitt16
+  weights: https://huggingface.co/facebook/EUPE-ViT-T/resolve/main/EUPE-ViT-T.pt
+  patch_current.weight: 0.3
+  patch_next.weight: 0.3
+  raw_patch_current.weight: 0.01
+  raw_patch_next.weight: 0.01
+  batch_size: 128
+```
+
+Smoke test:
+
+```text
+Command:
+STABLEWM_HOME=/workspace/stable_worldmodel .venv/bin/python train.py \
+  --config-name=wt_lewm_v2_3 wandb.enabled=false \
+  subdir=wt-v23-vitt-dual-recon-smoke \
+  output_model_name=wt_v23_vitt_dual_recon_smoke \
+  trainer.max_epochs=2 +trainer.limit_train_batches=2 +trainer.limit_val_batches=1 \
+  eval_visualization.enabled=false loader.batch_size=2 loader.num_workers=0 \
+  loader.persistent_workers=false loader.prefetch_factor=null
+
+Result:
+passed, exit code 0. The smoke test completed sanity validation, tiny training,
+validation, and checkpoint save.
+```
+
+New training run:
+
+```text
+tmux session:
+wt_v23_vitt_dual_recon_train
+
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v23-vitt16-dual-recon-raw001-frozen5-lora5-pusht-10ep-wandb
+
+local log:
+/workspace/stable_worldmodel/wt-v23-vitt16-dual-recon-raw001-frozen5-lora5-pusht-10ep-wandb.log
+```
+
+Startup check:
+
+```text
+Model: EUPE ViT-T, 14.43M total params, 8.94M trainable at epoch 1.
+LoRA schedule: epoch 1/10 active=False, start_epoch=5.
+Initial validation:
+  raw_patch_current_loss=0.271604
+  raw_patch_next_loss=0.273857
+  nonfinite_raw_patch_current_loss_metric=0
+  nonfinite_raw_patch_next_loss_metric=0
+  structured_pred_loss=0.463710
+  sigreg_loss=0.141949
+  loss split: structured 76.56%, sigreg 23.44%
+First backward:
+  grad_norm=0.962848, clipping=off
+Step 100:
+  loss=0.581718
+  structured=0.4378
+  sigreg=0.1439
+  samples/s=191.0
+  grad_norm=0.663444
+GPU memory around step 100:
+  24.6GB / 46.1GB
+```
+
+Conclusion:
+
+```text
+The dual reconstruction path is live in training and validation. Raw EUPE patch
+reconstruction is weighted lightly (0.01) while adaptor patch reconstruction
+remains the main dense feature objective.
+```
+
+### 2026-05-04 v2.3 linear raw EUPE reconstruction head
+
+Reason:
+
+```text
+The first dual-reconstruction implementation appended the raw EUPE feature
+output to the slot decoder's large per-patch/per-slot final projection. With
+batch_size=128 this raised frozen-stage memory to about 24.6GB and reduced
+throughput to about 191 samples/s at step 100.
+```
+
+Change:
+
+```text
+Stopped the monolithic dual-recon run at epoch 0, about 478/13933 steps. No
+checkpoint was saved.
+
+SlotConditionedPatchDecoder now keeps the main decoder output at:
+  adaptor_patch_recon, delta_recon, mask_logits
+
+The raw EUPE reconstruction is produced by a lightweight post-aggregation
+linear head:
+  raw_eupe_recon = Linear(adaptor_patch_recon)
+
+This avoids materializing raw EUPE output over the full (B,T,N,K,D) decoder
+tensor.
+```
+
+Smoke test:
+
+```text
+Command:
+STABLEWM_HOME=/workspace/stable_worldmodel .venv/bin/python train.py \
+  --config-name=wt_lewm_v2_3 wandb.enabled=false \
+  subdir=wt-v23-vitt-linear-raw-smoke \
+  output_model_name=wt_v23_vitt_linear_raw_smoke \
+  trainer.max_epochs=2 +trainer.limit_train_batches=2 +trainer.limit_val_batches=1 \
+  eval_visualization.enabled=false loader.batch_size=2 loader.num_workers=0 \
+  loader.persistent_workers=false loader.prefetch_factor=null
+
+Result:
+passed, exit code 0. Tiny train/validation/checkpoint flow completed.
+Trainable params dropped from about 8.936M to about 8.875M.
+```
+
+LoRA memory test:
+
+```text
+Config override:
+wm.lora.start_epoch=0
+loader.batch_size=128
+trainer.max_epochs=2
+limit_train_batches=2
+limit_val_batches=1
+
+Result:
+LoRA active from epoch 1/2.
+Peak sampled GPU memory: 27451 MiB.
+raw_patch_next_loss stayed finite; first grad_norm=0.954912.
+```
+
+Restarted training:
+
+```text
+tmux session:
+wt_v23_vitt_linear_raw_train
+
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v23-vitt16-dual-recon-linearraw001-frozen5-lora5-pusht-10ep-wandb
+
+local log:
+/workspace/stable_worldmodel/wt-v23-vitt16-dual-recon-linearraw001-frozen5-lora5-pusht-10ep-wandb.log
+```
+
+Startup check:
+
+```text
+Model: EUPE ViT-T, 14.37M total params, 8.87M trainable at epoch 1.
+LoRA schedule: epoch 1/10 active=False, start_epoch=5.
+Initial validation:
+  raw_patch_next_loss=0.259330
+  nonfinite_raw_patch_next_loss_metric=0
+First backward:
+  grad_norm=0.970175, clipping=off
+Step 100:
+  loss=0.590506
+  structured=0.4495
+  sigreg=0.141
+  samples/s=216.8
+  grad_norm=0.647489
+GPU memory around step 100:
+  23857 MiB / 46068 MiB
+```
+
+Conclusion:
+
+```text
+The linear raw head reduced frozen-stage memory by about 0.75GB and improved
+step-100 throughput from about 191 to 217 samples/s in the observed startup
+window. LoRA-on memory is still materially higher, about 27.45GB peak in the
+short test, so the planned frozen-first schedule remains useful.
+```
+
+## 2026-05-04 WT-LeWM v2.3 patch learning fix, Stage B
+
+Changes implemented from `docs/wt_lewm_v2_3_patch_learning_fix_plan.md`:
+
+```text
+1. Replaced multiplicative patch focal regression with additive focal SmoothL1
+   plus weighted cosine feature loss and detailed focal diagnostics.
+2. Added EMA target adaptor. Online adaptor still drives tokenizer/state; EMA
+   adaptor supplies `target_patch_features` for patch reconstruction targets.
+3. Split raw EUPE, online adapted, and EMA target patch features in outputs and
+   validation visualizations.
+4. Added teacher-forced next decoder path:
+   D(g_{t+1}, S_{t+1}) -> P_{t+1}.
+5. Added feature sanity, teacher-forced next, prediction, slot identity, and
+   shortcut visualization panels.
+6. Switched `config/train/wt_lewm_v2_3.yaml` to Stage B current-recon-only:
+   LoRA off, patch_current.weight=1.0, patch_next/patch_tf_next/raw/delta/slot
+   budget off, additive focal w_max=8, cosine_weight=0.5, EMA tau=0.996.
+```
+
+Smoke test:
+
+```text
+Command:
+STABLEWM_HOME=/workspace/stable_worldmodel .venv/bin/python train.py \
+  --config-name=wt_lewm_v2_3 wandb.enabled=false \
+  subdir=wt-v23-patchfix-stageb-smoke \
+  output_model_name=wt_lewm_v2_3_patchfix_stageb_smoke \
+  trainer.max_epochs=2 +trainer.limit_train_batches=2 +trainer.limit_val_batches=1 \
+  loader.batch_size=2 loader.num_workers=0 loader.persistent_workers=false \
+  loader.prefetch_factor=null eval_visualization.enabled=true \
+  eval_visualization.include_sanity=true
+
+Result:
+passed, exit code 0. Train/validation/checkpoint flow completed.
+15 visualization PNGs were saved under:
+/workspace/stable_worldmodel/wt-v23-patchfix-stageb-smoke/visualizations
+```
+
+Stage B training:
+
+```text
+tmux session:
+wt_v23_patchfix_stageb
+
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v23-patchfix-stageb-current-ema-vitt16-pusht-wandb
+
+local log:
+/workspace/stable_worldmodel/wt-v23-patchfix-stageb-current-ema-vitt16-pusht-wandb.log
+```
+
+Startup observations:
+
+```text
+Model: EUPE ViT-T, LoRA disabled, EMA target adaptor enabled.
+Trainable params: 8.862M.
+Initial GPU memory during training: about 19.5GB, GPU util 99%.
+First backward: grad_norm=1.33625, clipping=off.
+Step 100:
+  loss=2.72459
+  structured=0.9013
+  sigreg=1.823
+  samples/s=179.9
+  grad_norm=1.27977
+Step 200:
+  loss=2.22638
+  structured=0.5925
+  sigreg=1.634
+  samples/s=206.5
+  grad_norm=1.20518
+```
+
+Early conclusion:
+
+```text
+The patch-fix Stage B path is runnable and finite. The current reconstruction
+loss is decreasing in the first 200 steps, while SIGReg is still the dominant
+component because this diagnostic config intentionally raises patch target/stat
+regularization. The decisive check is epoch-level validation visualization:
+current recon should become visually aligned with EMA target PCA before moving
+to teacher-forced-next or predicted-next stages.
+```
+
+### 2026-05-04 17:36 UTC - v2.3 Stage B early stop
+
+Decision:
+
+```text
+Stopped the current Stage B experiment early after epoch 3 validation.
+The run had entered epoch 4 for one train batch, but the clean checkpoint and
+visualizations are from epoch 3 at global_step=41799.
+```
+
+Evidence:
+
+```text
+Checkpoint saved:
+/workspace/stable_worldmodel/wt-v23-patchfix-stageb-current-ema-vitt16-pusht-wandb/wt_lewm_v2_3_patchfix_stageb_current_ema_vitt16_epoch_3_object.ckpt
+
+Latest W&B/local run:
+https://wandb.ai/edward20121127/lewm/runs/wt-v23-patchfix-stageb-current-ema-vitt16-pusht-wandb
+/workspace/stable_worldmodel/wt-v23-patchfix-stageb-current-ema-vitt16-pusht-wandb.log
+
+Train-step log summaries:
+epoch 1 structured: avg=0.14385, first10=0.39575, last10=0.11064
+epoch 2 structured: avg=0.11460, first10=0.10575, last10=0.11082
+epoch 3 structured: avg=0.10544, first10=0.11551, last10=0.09656
+
+epoch 1 total loss: avg=2.09719
+epoch 2 total loss: avg=2.33381
+epoch 3 total loss: avg=2.34294
+
+epoch 3 sigreg stayed dominant:
+sigreg avg=2.23752, sig_patch_target weighted avg around 2.10.
+```
+
+Conclusion:
+
+```text
+The useful trainable current-reconstruction term improved quickly in early
+epoch 1, then mostly plateaued around 0.10-0.11. Validation visualizations at
+epochs 2 and 3 still show weak object/contact reconstruction: target EMA patch
+PCA has object structure, but teacher-forced/current decoded features remain
+too blob-like and error stays concentrated on the object/contact region.
+
+This is not a good Stage B pass. Do not advance blindly to Stage C dynamics.
+Next step should be a smaller diagnostic change to the Stage B objective or
+decoder/adaptor path, then rerun from a fresh config.
+```
+
+### 2026-05-04 17:58 UTC - v2.3 Q-Former no-slot diagnostic started
+
+Change:
+
+```text
+Added a qformer representation mode for v2.3:
+- adaptor concept/query tokens are used directly as state tokens;
+- AdaptiveTemporalSlotTokenizer / gate refinement is bypassed;
+- decoder can be switched to PatchQueryCrossAttentionDecoder;
+- EUPE remains frozen, LoRA disabled, patch target remains EMA adaptor.
+```
+
+Run:
+
+```text
+tmux:
+wt_v23_qformer_1ep
+
+watcher:
+wt_v23_qformer_watcher
+
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v23-qformer-crossattn-stageb-1ep-vitt16-pusht-wandb
+
+local log:
+/workspace/stable_worldmodel/wt-v23-qformer-crossattn-stageb-1ep-vitt16-pusht-wandb.log
+
+status file:
+/workspace/stable_worldmodel/wt-v23-qformer-crossattn-stageb-1ep-vitt16-pusht-wandb/QFORMER_WATCHER_STATUS.md
+```
+
+Config override:
+
+```text
+trainer.max_epochs=1
+wm.representation=qformer
+wm.num_queries=8
+wm.num_object_slots=8
+wm.num_register_slots=0
+wm.decoder.type=patch_query_cross_attention
+wm.decoder.depth=1
+wm.decoder.include_global=true
+wm.freeze_eupe=true
+wm.lora.enabled=false
+loss.sigreg.patch_target_weight=0.0
+```
+
+Early train signal:
+
+```text
+step 100: loss=0.653862 structured=0.3967 sigreg=0.2572 grad_norm=0.46384 samples/s=240.5
+step 200: loss=0.497167 structured=0.3184 sigreg=0.1788 grad_norm=0.404283 samples/s=265.0
+step 300: loss=0.442230 structured=0.2762 sigreg=0.1660 grad_norm=0.510013 samples/s=265.0
+step 400: loss=0.419517 structured=0.2413 sigreg=0.1782 grad_norm=0.351891 samples/s=266.8
+```
+
+Preliminary conclusion:
+
+```text
+The no-slot Q-Former + patch-query cross-attention decoder branch has much
+better early current-reconstruction convergence than the previous adaptive-slot
+Stage B run. Previous slot Stage B had structured=0.9013 at step 100 and
+structured=0.5925 at step 200; this run reaches 0.3967 and 0.3184 at the same
+steps. This strongly suggests the earlier failure is tied to the slot/decoder
+bottleneck rather than frozen EUPE or the EMA target alone.
+
+Need to wait for full epoch-1 validation visualizations before deciding whether
+to keep this path, add slot-like constraints back, or reduce global shortcut.
+```
+
+### 2026-05-04 19:03 UTC - v2.4 query dynamics run started
+
+Change:
+
+```text
+Defined WT-LeWM v2.4 as the no-slot query-state branch:
+- abandoned AdaptiveTemporalSlotTokenizer/gates for this run;
+- adaptor concept/query tokens are used directly as state tokens;
+- patch decoder is PatchQueryCrossAttentionDecoder;
+- dynamics losses are enabled: global_next, query_next, patch_tf_next,
+  patch_next, and delta_patch;
+- EUPE is not used. The encoder is the previous LWM ViT-tiny path from
+  spt.backbone.utils.vit_hf(pretrained=False);
+- target patch features come from the EMA target adaptor.
+```
+
+Config:
+
+```text
+config/train/wt_lewm_v2_4.yaml
+trainer.max_epochs=10
+loader.batch_size=128
+wm.type=wt_lewm_v2_4
+wm.representation=qformer
+wm.num_queries=8
+wm.decoder.type=patch_query_cross_attention
+loss.patch_current.weight=0.3
+loss.patch_tf_next.weight=0.3
+loss.patch_next.weight=0.3
+loss.delta_patch.weight=0.05
+```
+
+Smoke test:
+
+```text
+Passed a 2-train-batch / 1-val-batch smoke run with visualization enabled.
+Artifacts:
+/workspace/stable_worldmodel/wt-v24-query-dyn-smoke
+```
+
+Formal run:
+
+```text
+tmux train session:
+wt_v24_train
+
+watcher:
+wt_v24_watcher
+
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v24-query-dynamics-vit-tiny-pusht-wandb
+
+local log:
+/workspace/stable_worldmodel/wt-v24-query-dynamics-vit-tiny-pusht-wandb.log
+
+status file:
+/workspace/stable_worldmodel/wt-v24-query-dynamics-vit-tiny-pusht-wandb/V24_WATCHER_STATUS.md
+```
+
+Early signal:
+
+```text
+step 0: grad_norm=3.69471, clipping=off
+step 100: loss=1.15942 structured=0.749 sigreg=0.4104 grad_norm=2.01166 samples/s=192.5
+```
+
+Notes:
+
+```text
+The run is finite and training is progressing. Early validation target patch
+features are still very position-like/correlated because this version starts
+from the old randomly initialized LWM ViT path instead of pretrained EUPE.
+Metric names containing "slot" are legacy labels; in v2.4 they refer to query
+tokens. The initial unused-parameter warning is from the old projector module
+remaining constructed but unused by the adaptor path; it is not fatal for this
+run, but should be cleaned before the next long run.
+```
+
+### 2026-05-04 22:05 UTC - v2.4 patch target + anti-shortcut run started
+
+Reason:
+
+```text
+The first v2.4 query-dynamics run reached epoch 1 but showed shortcut behavior:
+pos-only reconstruction was better than normal reconstruction and query shuffle
+barely changed the decoder output. Target patch PCA was visually structured, but
+high-dimensional patch geometry was still too correlated for a trustworthy
+patch-next signal.
+```
+
+Code/config changes:
+
+```text
+- Keep v2.4 query path and old LWM ViT-tiny frontend; no external model.
+- Make sigreg.patch_target_weight apply to the online patch features during fit;
+  EMA target features then inherit this geometry through the target adaptor EMA.
+- Set loss.sigreg.patch_target_weight=5e-5.
+- Disable decoder global context: decoder.include_global=false,
+  global_context_scale=0.0.
+- Remove decoder patch-query residual shortcut with query_residual_scale=0.0.
+- Disable decoder slot/query id injection with decoder.slot_id_strength=0.0.
+- Add decoder_shortcut loss with weight=0.05, margin=0.05. It penalizes normal
+  reconstruction not being better than zero-query or shuffled-query decoding.
+- Cleaned unused v2.4 projector/global decoder parameters.
+```
+
+Smoke:
+
+```text
+Passed 2-train-batch / 1-val-batch smoke:
+/workspace/stable_worldmodel/wt-v24-patchtarget-antishortcut-smoke3
+
+The one-batch smoke hit a scheduler division-by-zero edge case from the
+limit_train_batches=1 override, not a model issue.
+```
+
+Formal run:
+
+```text
+tmux train session:
+wt_v24_antishortcut
+
+watcher:
+wt_v24_antishortcut_watcher
+
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v24-query-dynamics-patchtarget-antishortcut-pusht-wandb
+
+local log:
+/workspace/stable_worldmodel/wt-v24-query-dynamics-patchtarget-antishortcut-pusht-wandb.log
+
+status file:
+/workspace/stable_worldmodel/wt-v24-query-dynamics-patchtarget-antishortcut-pusht-wandb/V24_ANTISHORTCUT_WATCHER_STATUS.md
+```
+
+Initial checks:
+
+```text
+All tracked parameters received gradients on the first backward pass.
+step 0: grad_norm=3.67341, clipping=off
+```
+
+
+<!-- wt-v24-query-dynamics-watcher-complete -->
+## WT-LeWM v2.4 Query Dynamics Watcher
+
+Updated: 2026-05-04 21:59:17 UTC
+
+Status: `interrupted`
+
+Run:
+- tmux: `wt_v24_train`
+- W&B: https://wandb.ai/edward20121127/lewm/runs/wt-v24-query-dynamics-vit-tiny-pusht-wandb
+- local log: `/workspace/stable_worldmodel/wt-v24-query-dynamics-vit-tiny-pusht-wandb.log`
+- run dir: `/workspace/stable_worldmodel/wt-v24-query-dynamics-vit-tiny-pusht-wandb`
+
+Latest scalar snippets:
+```text
+latest_train: [train-step] epoch=2/10 batch_idx=966 global_step=14900 step_time=0.665s samples/s=192.5 loss=0.414799 structured=0.2734 sigreg=0.1414 sigG=0.052 sigS=0.0282 sigP=0 budget=0 lr=4.883e-05
+latest_validate: [validate] epoch=1/10 end global_step=13933
+latest_nonfinite_or_skip: none
+latest_error: 21:59:15.674 | ERROR   (932519, stable_pretraining.callbacks.cpu_offload) | Exception: KeyboardInterrupt:
+```
+
+Latest checkpoints:
+- /workspace/stable_worldmodel/wt-v24-query-dynamics-vit-tiny-pusht-wandb/wt_lewm_v2_4_query_dynamics_vit_tiny_pusht_epoch_1_object.ckpt
+- /workspace/stable_worldmodel/wt-v24-query-dynamics-vit-tiny-pusht-wandb/wt_lewm_v2_4_query_dynamics_vit_tiny_pusht_weights.ckpt
+
+Latest visualizations:
+- /workspace/stable_worldmodel/wt-v24-query-dynamics-vit-tiny-pusht-wandb/visualizations/epoch_1_step_13933_batch_0_sample_0_decoder_shortcut.png
+- /workspace/stable_worldmodel/wt-v24-query-dynamics-vit-tiny-pusht-wandb/visualizations/epoch_1_step_13933_batch_0_sample_0_feature_sanity.png
+- /workspace/stable_worldmodel/wt-v24-query-dynamics-vit-tiny-pusht-wandb/visualizations/epoch_1_step_13933_batch_0_sample_0_prediction.png
+- /workspace/stable_worldmodel/wt-v24-query-dynamics-vit-tiny-pusht-wandb/visualizations/epoch_1_step_13933_batch_0_sample_0_slot_identity.png
+- /workspace/stable_worldmodel/wt-v24-query-dynamics-vit-tiny-pusht-wandb/visualizations/epoch_1_step_13933_batch_0_sample_0_teacher_forced_next.png
+
+Next planned human/Codex action:
+```text
+Inspect v2.4 query-dynamics loss curves, next-prediction visualizations, target patch health, and shortcut metrics. The slot metric names are legacy labels and refer to query tokens in this run.
+```
+
+## 2026-05-05 04:27 UTC - v2.4 global-separated RoPE query decoder run
+
+Reason:
+
+```text
+Epoch 2 teacher-forced visualization from the previous v2.4 anti-shortcut run
+still showed poor next-patch reconstruction. Because teacher-forced decoding was
+bad, the bottleneck looked like query representation + decoder binding rather
+than predictor rollout. The previous run was interrupted at epoch 3 around
+global_step=28800.
+```
+
+Code/config changes:
+
+```text
+- v2.4 qformer mode now supports disabling global/query fusion:
+  cfg.wm.global_fuse_queries=False makes JointAdaptiveWTJEPA keep global as the
+  adaptor/CLS global token, rather than pooling queries back into global.
+- PatchQueryCrossAttentionDecoder now supports explicit 2D patch position
+  conditioning and 2D RoPE in patch-to-query cross-attention.
+- v2.4 config disables free per-patch learned decoder queries
+  (decoder.learned_patch_queries=False) and uses shared patch query + position
+  projection + RoPE.
+- decoder_shortcut is now sparse during training:
+  loss.decoder_shortcut.train_every_n_steps=100, while validation still logs
+  pos-only/query-shuffle diagnostics.
+- target patch SIGReg is kept unchanged.
+```
+
+Smoke:
+
+```text
+Passed py_compile for jepa.py, module.py, train.py.
+Passed a 2-train-batch / 1-val-batch smoke with W&B disabled:
+/root/.stable_worldmodel/wt-v24-sep-rope-smoke
+
+Smoke produced 5 visualization panels under:
+/root/.stable_worldmodel/wt-v24-sep-rope-smoke/visualizations
+
+All tracked parameters received gradients on the first backward pass.
+No nonfinite losses were reported in the smoke.
+```
+
+Formal run:
+
+```text
+tmux session:
+wt_v24_sep_rope
+
+watcher session:
+wt_v24_sep_rope_watcher
+
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v24-query-dynamics-global-sep-rope-pusht-wandb
+
+local log:
+/workspace/stable_worldmodel/wt-v24-query-dynamics-global-sep-rope-pusht-wandb.log
+
+run dir:
+/workspace/stable_worldmodel/wt-v24-query-dynamics-global-sep-rope-pusht-wandb
+
+watcher status:
+/workspace/stable_worldmodel/wt-v24-query-dynamics-global-sep-rope-pusht-wandb/V24_SEP_ROPE_WATCHER_STATUS.md
+```
+
+Initial checks:
+
+```text
+W&B initially failed with entity=lewm permission denied; restarted with
+wandb.config.entity=edward20121127.
+Training entered epoch 1 successfully.
+First observed gradient: global_step=0 grad_norm=3.31282 clipping=off.
+First console train sample:
+global_step=100 step_time=0.679s samples/s=188.6 loss=1.23031
+structured=0.7164 sigreg=0.5139.
+GPU snapshot after start: 28.2GB / 46.1GB, 100% util.
+```
+
+## 2026-05-05 04:55 UTC - v2.4 sep-rope query decoder with stronger SIGReg
+
+Reason:
+
+```text
+The v2.4 query run still showed weak object-level next patch reconstruction.
+Hypothesis from the discussion: global/query SIGReg might be too weak, while
+dynamics patch-next losses should stay enabled.
+```
+
+Config changes:
+
+```text
+config/train/wt_lewm_v2_4.yaml
+- output_model_name: wt_lewm_v2_4_query_dynamics_sep_rope_sigreg
+- loss.sigreg.global_weight: 0.001 -> 0.0015
+- loss.sigreg.slot_weight: 0.0001 -> 0.0005
+- loss.sigreg.patch_target_weight kept at 0.00005
+- dynamics patch losses kept enabled:
+  patch_current.weight=0.3
+  patch_tf_next.weight=0.3
+  patch_next.weight=0.3
+  delta_patch.weight=0.05
+```
+
+Smoke:
+
+```text
+Passed py_compile for jepa.py, module.py, train.py.
+Passed 2 train batches + 1 val batch with W&B disabled.
+Smoke first backward: grad_norm=5.54301 clipping=off.
+No nonfinite losses were reported.
+Smoke visualizations:
+/workspace/stable_worldmodel/wt-v24-sep-rope-sigreg-smoke/visualizations
+```
+
+Formal run:
+
+```text
+tmux session:
+wt_v24_sep_rope_sigreg
+
+watcher session:
+wt_v24_sep_rope_sigreg_watcher
+
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v24-query-dynamics-sep-rope-sigreg-pusht-wandb
+
+local log:
+/workspace/stable_worldmodel/wt-v24-query-dynamics-sep-rope-sigreg-pusht-wandb.log
+
+run dir:
+/workspace/stable_worldmodel/wt-v24-query-dynamics-sep-rope-sigreg-pusht-wandb
+
+watcher status:
+/workspace/stable_worldmodel/wt-v24-query-dynamics-sep-rope-sigreg-pusht-wandb/V24_SEP_ROPE_SIGREG_WATCHER_STATUS.md
+```
+
+Initial checks:
+
+```text
+Training started with W&B entity edward20121127.
+Sanity validation at global_step=0 reported no nonfinite losses.
+First observed gradient: global_step=0 grad_norm=4.05104 clipping=off.
+
+First console train samples:
+global_step=100 step_time=0.684s samples/s=187.2 loss=2.01147
+structured=0.7746 sigreg=1.237 sigG=0.2275 sigS=0.8047 sigP=0.1118
+
+global_step=200 step_time=0.680s samples/s=188.2 loss=1.65529
+structured=0.5141 sigreg=1.141 sigG=0.2217 sigS=0.7109 sigP=0.1113
+
+Observation: stronger SIGReg is now intentionally large and currently dominates
+the total loss. Monitor whether object-level patch PCA improves; if dynamics
+still does not improve, the next likely adjustment is reducing slot/query
+SIGReg slightly rather than disabling patch-next dynamics.
+```
+
+## 2026-05-05 06:36 UTC - v2.4 query path simplification smoke
+
+Reason:
+
+```text
+Stopped the running stronger-SIGReg v2.4 experiment to simplify the query model
+before continuing experiments. The old qformer tokenizer path had become mostly
+a compatibility wrapper and made the architecture look heavier than it was.
+```
+
+Changes:
+
+```text
+- Stopped tmux sessions:
+  wt_v24_sep_rope_sigreg
+  wt_v24_sep_rope_sigreg_watcher
+- Added ConceptQueryStateBuilder for v2.4 query mode.
+- v2.4 no longer uses QFormerQueryTokenizer.
+- ConceptQueryStateBuilder requires adaptor query seeds and has no fallback
+  learned query parameter.
+- Predictor still receives adaptor.concept_tokens directly as query identity
+  embedding.
+- Set wm.qformer.refine_queries=False so the state builder is parameter-free
+  in the main v2.4 config.
+- Updated docs/wt_lewm_v2_4_implement.md to reflect the slimmer pipeline.
+```
+
+Smoke:
+
+```text
+Command:
+2 train batches + 1 val batch, batch_size=4, W&B disabled.
+
+Output dir:
+/workspace/stable_worldmodel/wt-v24-slim-query-smoke2
+
+Visualizations:
+/workspace/stable_worldmodel/wt-v24-slim-query-smoke2/visualizations
+
+Parameter count:
+total=16,783,617
+trainable=13,767,103
+
+First backward:
+All tracked parameters received gradients.
+
+Train samples:
+global_step=1 loss=1.09373 structured=1.041 sigreg=0.05069 grad_norm=5.44892
+global_step=2 loss=1.09233 structured=1.041 sigreg=0.05118 grad_norm=5.33866
+
+Nonfinite:
+fit/nonfinite_any_loss_metric=0.0
+validate/nonfinite_any_loss_metric=0.0
+```
+
+## 2026-05-05 08:35 UTC - v2.5 attributable predictive tokens implementation and smoke
+
+Implemented WT-LeWM v2.5 from `docs/wt_lewm_v2_5_complete_plan.md`.
+
+Architecture:
+
+```text
+RGB frames
+-> trainable ViT-tiny encoder
+-> PatchBasisTransformerAdaptor with EMA target adaptor
+-> AttributablePredictiveTokenizer
+   global attribution pooled token + 8 attributed spatial tokens
+-> FactorizedSlotPredictor over [global, spatial tokens]
+-> AttributionDecoder for predicted next EMA patch features
+```
+
+Main training losses:
+
+```text
+global_next + 0.1 * spatial_next
++ 0.2 * patch_next
++ SIGReg(global/spatial/patch target/recon) + patch_stat
++ weak attribution area/sharp regularization
+```
+
+Implementation notes:
+
+```text
+- Added PatchBasisTransformerAdaptor, AttributablePredictiveTokenizer, and
+  AttributionDecoder in module.py.
+- Added AttributableWTJEPA in jepa.py.
+- Added v2.5 build branch and attributable_wtlejepa_v25_forward in train.py.
+- Added config/train/wt_lewm_v2_5.yaml.
+- Decoder shortcut is validation-only:
+  loss.decoder_shortcut.train_every_n_steps=0.
+- Current and teacher-forced decoder paths are skipped during training when
+  their weights are 0, and kept for validation diagnostics/visualization.
+- AttributionDecoder now decodes token-by-token and does not materialize
+  (B,T,K,N,D) contribution tensors unless explicitly requested.
+- Removed unused cls residual parameters when attribution.lambda_cls=0.
+```
+
+Smoke tests:
+
+```text
+py_compile:
+.venv/bin/python -m py_compile module.py jepa.py train.py
+
+Small smoke:
+batch_size=4, 2 train batches, 1 validation batch, W&B disabled.
+Output dir:
+/workspace/stable_worldmodel/wt-v25-attributable-smoke-oomfix
+Visualizations:
+/workspace/stable_worldmodel/wt-v25-attributable-smoke-oomfix/visualizations
+
+Small smoke train samples:
+global_step=1 loss=0.881432 structured=0.2425 sigreg=0.6369 grad_norm=2.66073
+global_step=2 loss=0.865764 structured=0.2425 sigreg=0.6212 grad_norm=2.47605
+Nonfinite validation metrics were 0.
+
+Batch-128 memory/loss smoke:
+batch_size=128, 2 train batches, validation disabled, W&B disabled.
+Output dir:
+/workspace/stable_worldmodel/wt-v25-attributable-smoke-b128-scaled
+
+Train samples after batch-size-aware SIGReg scaling:
+global_step=1 loss=0.482272 structured=0.2559 sigreg=0.2243 grad_norm=2.17833
+global_step=2 loss=0.486911 structured=0.2556 sigreg=0.2292 grad_norm=2.09096
+Reserved GPU memory after run: ~27.9 GB on L40S. No OOM.
+```
+
+Conclusion:
+
+```text
+The first formal v2.5 launch hit OOM because train-time decoder shortcut ran
+three extra full AttributionDecoder passes at batch_size=128. The fix was to
+make shortcut validation-only and make the decoder memory-linear in tokens.
+
+The batch-128 smoke also showed the document default SIGReg weights made SIGReg
+dominate the loss (~20 vs structured ~0.24). Config weights were scaled for
+batch_size=128, yielding a healthier startup ratio: structured ~0.256,
+SIGReg ~0.224.
+```
+
+## 2026-05-05 08:40 UTC - v2.5 high-throughput config
+
+Reason:
+
+```text
+User required batch_size=128 training step time <= 0.3s. The first v2.5
+formal run had stable train step_time=0.630s at global_step=100, so it was
+stopped and the implementation/config was tightened for throughput.
+```
+
+Efficiency changes:
+
+```text
+- patch_size: 14 -> 28, reducing patch grid from 16x16=256 to 8x8=64.
+- PatchBasisTransformerAdaptor depth: 4 -> 1.
+- AttributionDecoder hidden_dim: 512 -> 256.
+- Predictor depth: 4 -> 2.
+- Predictor mlp_dim: 1024 -> 512.
+- SIGReg patch_num_patches: 16 -> 8.
+- SIGReg num_proj: 512 -> 128.
+```
+
+Speed smoke:
+
+```text
+Command:
+batch_size=128, 12 train batches, validation disabled, W&B disabled.
+
+Output dir:
+/workspace/stable_worldmodel/wt-v25-speed-test-p28
+
+Steady train step times:
+global_step=2  step_time=0.171s
+global_step=3  step_time=0.170s
+global_step=4  step_time=0.170s
+global_step=5  step_time=0.170s
+global_step=6  step_time=0.178s
+global_step=7  step_time=0.209s
+global_step=8  step_time=0.174s
+global_step=9  step_time=0.172s
+global_step=10 step_time=0.170s
+global_step=11 step_time=0.171s
+
+Warmup/epoch-end steps were slower and are not representative:
+global_step=1 step_time=0.768s
+global_step=12 step_time=0.542s
+
+Reserved GPU memory at checkpoint: ~7.18 GB.
+```
+
+Visualization smoke:
+
+```text
+batch_size=4, 2 train batches, 1 validation batch, W&B disabled.
+Output dir:
+/workspace/stable_worldmodel/wt-v25-fast-smoke
+Visualizations:
+/workspace/stable_worldmodel/wt-v25-fast-smoke/visualizations
+
+Validation visualization produced 5 panels successfully.
+```
+
+Formal fast run:
+
+```text
+tmux:
+wt_v25_fast
+
+local log:
+/workspace/stable_worldmodel/wt-v25-attributable-fast-pusht-wandb.log
+
+watcher:
+/workspace/stable_worldmodel/wt-v25-attributable-fast-pusht-wandb/V25_FAST_WATCHER_STATUS.md
+
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v25-attributable-fast-pusht-wandb
+
+Initial checks:
+sanity validation nonfinite_any_loss_metric=0.0
+global_step=0 grad_norm=1.61812 clipping=off
+global_step=100 step_time=0.174s samples/s=736.0 loss=0.422369
+global_step=200 step_time=0.178s samples/s=717.1 loss=0.373899
+GPU memory during run: ~7.4 GB.
+```
+
+### 2026-05-05 WT-LeWM v2.5 16x16 patch-grid correction
+
+The 8x8 `patch_size=28` fast run above was stopped because the patch grid is
+too coarse for PushT contact/object detail. Final v2.5 keeps the 16x16 patch
+grid (`img_size=224`, `patch_size=14`) and reaches the speed target by reducing
+non-spatial capacity instead.
+
+Final throughput-oriented config:
+
+```text
+patch grid: 16x16, patch_size=14
+batch_size: 128
+encoder: ViT-tiny hidden size 192, num_hidden_layers=7
+PatchBasisTransformerAdaptor depth: 0
+AttributionDecoder hidden_dim: 192
+Predictor depth: 1
+Predictor mlp_dim: 384
+SIGReg num_proj: 64
+metric/diagnostic logging throttled during training
+patch_recon SIGReg: validation metric only
+```
+
+16x16 speed smoke:
+
+```text
+Command:
+batch_size=128, 30 train batches, validation disabled, W&B disabled.
+
+Output dir:
+/workspace/stable_worldmodel/wt-v25-speed-test-p14-vit7
+
+Steady train step times:
+global_step=10 step_time=0.290s samples/s=441.9
+global_step=20 step_time=0.291s samples/s=439.8
+global_step=30 step_time=0.291s samples/s=440.5
+
+Reserved GPU memory at checkpoint: ~14.45 GB.
+```
+
+Validation smoke:
+
+```text
+Output dir:
+/workspace/stable_worldmodel/wt-v25-val-smoke-p14-vit7
+
+Visualizations:
+/workspace/stable_worldmodel/wt-v25-val-smoke-p14-vit7/visualizations
+
+Result:
+2 train batches + 1 validation batch completed successfully.
+Validation visualization produced 5 panels successfully.
+```
+
+Formal 16x16 run:
+
+```text
+tmux:
+wt_v25_train
+
+local log:
+/workspace/stable_worldmodel/wt-v25-attributable-p14-vit7-pusht-wandb.log
+
+run dir:
+/workspace/stable_worldmodel/wt-v25-attributable-p14-vit7-pusht-wandb
+
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v25-attributable-p14-vit7-pusht-wandb
+
+Initial checks:
+sanity validation nonfinite_any_loss_metric=0.0
+global_step=0 grad_norm=2.55202 clipping=off
+global_step=100 step_time=0.300s samples/s=427.3 loss=0.434585
+global_step=200 step_time=0.292s samples/s=438.7 loss=0.433957
+GPU memory during run: ~15.8 GB.
+```
+
+### 2026-05-05 WT-LeWM v2.5 anchored attributable-token collapse fix
+
+Implemented the first repair pass from
+`docs/wt_lewm_v2_5_attributable_tokens_collapse_fix_plan.md`.
+
+Code/config changes:
+
+```text
+ViT-tiny restored to 12 layers.
+AttributablePredictiveTokenizer now uses:
+- fixed 2x4 spatial anchors for K=8
+- scheduled anchor lambda, 2.0 -> 0.25 over 20000 steps
+- learnable attribution logit scale, init 5.0
+- separate global attribution scale warmup, 0.1 -> 1.0
+- token id residual before final LN
+- light position seed in the spatial value path
+
+Training loss now includes:
+- attr_sharp_loss
+- attr_overlap_loss
+- attr_area_loss
+- attr_proto_loss
+- attr_token_decorr_loss
+
+New diagnostics include:
+- assignment_pmax_mean/p90
+- slot_area min/max/std
+- slot_overlap mean/max
+- prototype cosine
+- anchor lambda/sigma/center distance
+- spatial_content_token_cosine
+```
+
+Smoke tests:
+
+```text
+Static check:
+python -m py_compile module.py jepa.py train.py
+
+2 train batches + 1 validation batch, W&B disabled:
+/workspace/stable_worldmodel/wt-v25-anchor-fix-smoke5
+
+Result:
+forward/backward passed, nonfinite_any_loss_metric=0.0
+validation visualization saved 10 panels including sanity and epoch panels.
+ViT config confirmed: hidden_size=192, num_hidden_layers=12, patch_size=14
+
+Initial tokenizer diagnostics:
+assignment_pmax_mean_metric ~= 0.64
+assignment_entropy_metric ~= 0.85
+slot_area_min/max ~= 0.09/0.16
+spatial_token_cosine_offdiag_mean_metric ~= 0.992
+spatial_content_token_cosine_offdiag_mean_metric = 1.0
+
+Conclusion:
+anchor assignment is no longer uniform at initialization, but content tokens
+are still collapsed before real training. This is the planned Phase-A watch
+item; if content-token cosine does not fall after early training, stop and
+strengthen the tokenizer/value path instead of continuing to planning.
+```
+
+Formal run started:
+
+```text
+tmux:
+wt_v25_fix_train
+
+local log:
+/workspace/stable_worldmodel/wt-v25-anchored-p14-vit12-pusht-wandb.log
+
+run dir:
+/workspace/stable_worldmodel/wt-v25-anchored-p14-vit12-pusht-wandb
+
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v25-anchored-p14-vit12-pusht-wandb
+
+Initial checks:
+sanity validation nonfinite_any_loss_metric=0.0
+global_step=0 grad_norm=69.2913 clipping=off
+global_step=100 step_time=0.410s samples/s=312.3 loss=11.6347 structured=0.3273 sigreg=11.26
+GPU memory at training start: ~20.4 GB.
+```
+
+Epoch 1 follow-up:
+
+```text
+Report:
+docs/wt_lewm_v2_5_epoch1_report.md
+
+Result:
+Stopped after epoch 1 validation and one epoch-2 logging point.
+
+Main conclusion:
+The anchored tokenizer fixed the original uniform-token collapse, but the run
+developed token usage collapse. Validation slot_area_min ~= 0.001 and
+slot_area_max ~= 0.479, so at least one token is nearly dead and one token
+dominates too much spatial area.
+
+Decision:
+Do not resume this run. Adjust area/anchor/sharpness schedule before restarting.
+```
+
+## 2026-05-05 WT-LeWM v2.5 balanced attributable tokenizer restart
+
+Implemented `docs/wt_lewm_v2_5_no_stage_balanced_attributable_tokens_plan.md`.
+
+Code/config changes:
+
+```text
+- AttributablePredictiveTokenizer now has per-token attribution bias.
+- Attribution scale is capped by a smooth schedule, init 2.5 -> max 4.0.
+- Anchor lambda now decays slowly, 2.0 -> 0.75 over 50000 steps.
+- Spatial token pooling is area-normalized mean pooling with explicit [value, log(area), fixed token-id].
+- Global token is lightly fused with the mean spatial token after tokenization.
+- attr_sharp_loss is metric/compat only; attr_entropy_band_loss is the active entropy constraint.
+- Added area/effective-token/dead-token/dominant-token/variance-ratio/norm-area-corr diagnostics.
+- spatial_next.weight increased to 0.3; SIGReg global/spatial weights set to 0.09/0.01.
+```
+
+Smoke test:
+
+```text
+Static check:
+python -m py_compile module.py train.py jepa.py
+
+2 train batches + 1 validation batch, W&B disabled:
+/workspace/stable_worldmodel/wt-v25-balanced-smoke
+
+Validation visualizations:
+/workspace/stable_worldmodel/wt-v25-balanced-smoke/visualizations
+
+Result:
+forward/backward passed and five validation panels were saved.
+sanity slot_area_min ~= 0.113, slot_area_max ~= 0.137, effective_token_count ~= 7.98.
+```
+
+Formal run started:
+
+```text
+tmux:
+wt_v25_balanced
+
+local log:
+/workspace/stable_worldmodel/wt-v25-balanced-p14-vit12-pusht-wandb.log
+
+run dir:
+/workspace/stable_worldmodel/wt-v25-balanced-p14-vit12-pusht-wandb
+
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v25-balanced-p14-vit12-pusht-wandb
+
+Initial checks:
+sanity validation nonfinite_any_loss_metric=0.0
+sanity effective_token_count ~= 7.98
+sanity slot_area_min/max ~= 0.103/0.140
+global_step=0 grad_norm=127.694 clipping=off
+global_step=100 step_time=0.408s samples/s=313.6 loss=25.8081 structured=0.2685 sigreg=25.51
+```
+
+## 2026-05-05 WT-LeWM v2.5 token-only SIGReg + decoder lr restart
+
+Change from previous v2.5 balanced run:
+
+```text
+- Disabled patch feature SIGReg in training:
+  sigreg.patch_target_weight = 0.0
+  sigreg.patch_recon_weight = 0.0
+  sigreg.patch_stat_weight = 0.0
+- Kept SIGReg only on global token and spatial/slot tokens.
+- Split decoder optimizer group and set attribution decoder lr = 1e-4.
+```
+
+Smoke tests:
+
+```text
+python -m py_compile train.py module.py jepa.py
+
+2 train batches + 1 validation batch, W&B disabled:
+/workspace/stable_worldmodel/wt-v25-token-sigreg-smoke
+/workspace/stable_worldmodel/wt-v25-token-sigreg-decoderlr-smoke
+
+Result:
+forward/backward passed. Optimizer split confirmed:
+decoder_opt -> model.attribution_decoder, lr=1e-4
+model_opt -> rest of model, base lr from config
+```
+
+Formal run:
+
+```text
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v25-token-sigreg-decoderlr-p14-vit12-pusht-wandb
+
+Local log:
+/workspace/stable_worldmodel/wt-v25-token-sigreg-decoderlr-p14-vit12-pusht-wandb.log
+
+Checkpoint:
+/workspace/stable_worldmodel/wt-v25-token-sigreg-decoderlr-p14-vit12-pusht-wandb/wt_lewm_v2_5_token_sigreg_decoderlr_p14_vit12_pusht_epoch_1_object.ckpt
+
+Validation visualizations:
+/workspace/stable_worldmodel/wt-v25-token-sigreg-decoderlr-p14-vit12-pusht-wandb/visualizations/epoch_1_step_27866_batch_0_sample_0_slot_identity.png
+/workspace/stable_worldmodel/wt-v25-token-sigreg-decoderlr-p14-vit12-pusht-wandb/visualizations/epoch_1_step_27866_batch_0_sample_0_prediction.png
+```
+
+Epoch 1 result:
+
+```text
+Epoch 1 completed at global_step=27866.
+Training was stopped shortly after epoch 2 started because validation confirmed token usage collapse.
+
+Numerics:
+nonfinite_any_loss_metric = 0
+train step_time ~= 0.42 s
+validate step_time ~= 0.323 s
+sigP = 0 throughout train logs, confirming patch SIGReg was disabled.
+
+Validation:
+slot_area_min = 0.00108
+slot_area_max = 0.31582
+spatial_dead_token_rate = 0.49943
+spatial_pmax_mean = 0.83205
+spatial_entropy_mean = 0.44597
+spatial_token_cosine_offdiag_mean = 0.15108
+spatial_content_token_cosine_offdiag_mean = 0.38490
+spatial_next_loss = 0.25364
+token_next_loss = 0.54201
+structured_pred_loss = 0.60006
+```
+
+Conclusion:
+
+```text
+Disabling patch feature SIGReg and raising decoder lr improved neither token coverage nor decoder attribution.
+The failure mode is not all-token cosine collapse and not NaN/OOM; it is token usage collapse.
+About half of the tokens are effectively dead, while decoder argmax is dominated by one token.
+Patch feature SIGReg is therefore not the primary cause of v2.5 token usage collapse.
+
+Next adjustment should target the attribution/tokenizer objective directly:
+batch occupancy or target-area regularization, stronger empty-token penalty,
+and/or decoder-mask/token-usage consistency so the decoder cannot ignore most tokens.
+```
+
+## 2026-05-06 v2.5.1 Shared Responsibility
+
+Implemented v2.5.1 to make tokenizer assignment, token pooling, decoder mask, and patch loss share one responsibility map.
+
+Design/code:
+
+```text
+Architecture doc:
+docs/wt_lewm_v2_5_1_shared_responsibility_implement.md
+
+Config:
+config/train/wt_lewm_v2_5_1.yaml
+
+Core changes:
+module.py AttributionDecoder now accepts assignment and can use mask_source=assignment.
+jepa.py AttributableWTJEPA passes tokenizer assignment into current decoding.
+train.py v2.5 forward passes next-frame assignment into predicted/teacher-forced next decoding.
+train.py patch loss can use per-token normalized responsibility loss.
+```
+
+Smoke test:
+
+```text
+python -m py_compile module.py jepa.py train.py
+
+2 train batches + 1 validation batch, W&B disabled:
+/workspace/stable_worldmodel/wt-v251-smoke
+
+Result:
+forward/backward/validation visualization passed.
+Visualization files were saved under:
+/workspace/stable_worldmodel/wt-v251-smoke/visualizations/
+```
+
+Formal run started:
+
+```text
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v251-sharedresp-p14-vit12-pusht-wandb
+
+tmux:
+wt_v251_train
+wt_v251_watch
+
+Local log:
+/workspace/stable_worldmodel/wt-v251-sharedresp-p14-vit12-pusht-wandb.log
+
+Watcher status:
+/workspace/stable_worldmodel/wt-v251-sharedresp-p14-vit12-pusht-wandb/V251_WATCHER_STATUS.md
+```
+
+Initial check:
+
+```text
+Training entered epoch 1.
+At global_step=100, console loss=21.5125, structured=0.6101, sigreg=20.88.
+nonfinite issues were not reported.
+The decoder mask head is intentionally unused when mask_source=assignment; reconstruction uses tokenizer assignment.
+```
+
+### Follow-up: no-global patch recon + local RGB/edge anchor
+
+The shared-responsibility run was stopped after epoch 1 because validation showed representation-level collapse:
+
+```text
+validate/sig_global_loss ~= 57.09
+validate/sig_spatial_loss ~= 70.93
+validate/target_global_variance_metric ~= 8.8e-08
+validate/patch_next_loss_epoch ~= 0.00936
+```
+
+Interpretation:
+
+```text
+The low patch losses were not trustworthy; the patch/global feature space had become too easy/smooth.
+SIGReg was acting as a collapse alarm rather than just a large weighted term.
+```
+
+Code/config changes:
+
+```text
+1. Paused old run:
+   wt-v251-sharedresp-p14-vit12-pusht-wandb
+
+2. Disabled global participation in patch reconstruction:
+   config/train/wt_lewm_v2_5_1.yaml
+   wm.decoder.global_bias_scale = 0.0
+   wm.decoder.use_global_context = false
+
+3. Added local RGB/edge patch anchor:
+   train.py _local_patch_descriptor
+   model.patch_local_head predicts a 20-dim descriptor per patch:
+   2x2 RGB cell means + RGB mean/std + Sobel edge mean/max
+
+4. Added training loss:
+   loss.patch_local.weight = 1.0
+```
+
+Smoke:
+
+```text
+python -m py_compile module.py jepa.py train.py
+
+2 train batches + 1 validation batch passed:
+/workspace/stable_worldmodel/wt-v251-local-smoke
+```
+
+New formal run:
+
+```text
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v251-localrgb-noglobal-p14-vit12-pusht-wandb
+
+tmux:
+wt_v251_local_train
+wt_v251_local_watch
+
+Local log:
+/workspace/stable_worldmodel/wt-v251-localrgb-noglobal-p14-vit12-pusht-wandb.log
+
+Watcher status:
+/workspace/stable_worldmodel/wt-v251-localrgb-noglobal-p14-vit12-pusht-wandb/V251_LOCAL_WATCHER_STATUS.md
+```
+
+Initial console check:
+
+```text
+global_step=100
+loss=23.8693
+structured=0.5838
+sigreg=21.75
+local=1.508
+step_time=0.518s
+```
+
+The batch-128 local RGB/edge run later OOMed around early epoch 1. It was restarted as a clean batch-112 run with CUDA expandable segments:
+
+```text
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v251-localrgb-noglobal-bs112-p14-vit12-pusht-wandb
+
+tmux:
+wt_v251_local_train
+wt_v251_local_watch
+
+Local log:
+/workspace/stable_worldmodel/wt-v251-localrgb-noglobal-bs112-p14-vit12-pusht-wandb.log
+
+Watcher:
+/workspace/stable_worldmodel/wt-v251-localrgb-noglobal-bs112-p14-vit12-pusht-wandb/V251_LOCAL_WATCHER_STATUS.md
+
+Initial status at global_step=300:
+loss=19.2567
+structured=0.5167
+sigreg=17.25
+patch_next=0.8825
+effective_token_count=7.8645
+dead_token_rate=0
+nonfinite=0
+step_time ~= 0.467s
+```
+
+## 2026-05-06 v2.5.1 batch-128 OOM diagnosis and fix
+
+The lower-batch restarts were invalid under the current constraint and were stopped. Batch size must remain 128.
+
+Observed OOMs:
+
+```text
+batch_size=128 localrgb/noglobal:
+OOM around global_step ~= 300.
+PyTorch allocated ~= 42.40 GiB, process memory ~= 44.29 GiB.
+
+batch_size=128 compact-return retry:
+OOM around global_step ~= 500.
+PyTorch allocated ~= 42.59 GiB, process memory ~= 44.34 GiB.
+```
+
+Diagnosis:
+
+```text
+The configured batch size was not the root cause.
+v2.5.1's training graph was too large at batch=128:
+ViT-tiny-12 over 4 frames + current decoder + teacher-forced next decoder
++ predicted next decoder + local RGB/edge head + token/SIGReg objectives.
+
+Returning the full training output dict also worsened memory pressure,
+because it contained large feature/mask tensors. Compacting the fit output
+helped but did not fully solve the peak-memory OOM.
+```
+
+Fixes applied:
+
+```text
+1. Fit stage now returns only compact scalar outputs:
+   loss, console scalar losses, and nonfinite monitor scalars.
+
+2. Enabled encoder activation checkpointing:
+   encoder.gradient_checkpointing_enable()
+
+3. Enabled AttributionDecoder activation checkpointing for per-token contrib_head.
+
+4. Froze decoder mask_head when decoder.mask_source=assignment, because the learned
+   mask head is unused in shared-responsibility mode.
+```
+
+Verification at unchanged batch_size=128:
+
+```text
+Probe:
+/workspace/stable_worldmodel/oom_probe_bs128_ckpt_return
+
+Command used limit_train_batches=320 and kept loader.batch_size=128.
+
+Result:
+global_step=640 completed without OOM.
+step_time ~= 0.57-0.60s.
+checkpoint memory log: allocated ~= 0.11 GiB, reserved ~= 8.12 GiB at epoch end.
+```
+
+New formal batch-128 run started after the memory fix:
+
+```text
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v251-localrgb-noglobal-bs128-ckpt-p14-vit12-pusht-wandb
+
+tmux:
+wt_v251_local_train
+wt_v251_local_watch
+
+Local log:
+/workspace/stable_worldmodel/wt-v251-localrgb-noglobal-bs128-ckpt-p14-vit12-pusht-wandb.log
+
+Watcher status:
+/workspace/stable_worldmodel/wt-v251-localrgb-noglobal-bs128-ckpt-p14-vit12-pusht-wandb/V251_LOCAL_WATCHER_STATUS.md
+
+Initial status:
+global_step=300
+step_time ~= 0.57s
+GPU memory ~= 8.3 GiB
+nonfinite_any_loss_metric not triggered
+```
+
+## 2026-05-06 v2.5.1 structural memory fix without checkpointing
+
+The checkpoint-based run was stopped because it hid the model-graph issue instead
+of fixing it.
+
+Structural changes:
+
+```text
+1. Fit-time dense decoder now trains only predicted next reconstruction.
+2. patch_current and patch_tf_next are validation/visualization diagnostics only.
+3. patch_next uses the same tokenizer assignment for decoder mask and per-token
+   responsibility loss.
+4. In fit, target next assignment is stop-gradient before being used by the
+   predicted-next decoder/loss.
+5. Global token remains predicted and SIGReg-regularized, but does not participate
+   in patch reconstruction.
+6. Batch size remains 128.
+7. encoder_gradient_checkpointing=false and decoder.use_checkpoint=false.
+```
+
+Verification:
+
+```text
+No-checkpoint batch-128 probe:
+limit_train_batches=360
+global_step=720 passed
+step_time ~= 0.405-0.413s
+reserved GPU memory ~= 17.37 GiB
+
+Stop-gradient assignment smoke:
+limit_train_batches=20
+global_step=40 passed
+step_time ~= 0.401-0.402s
+reserved GPU memory ~= 17.05 GiB
+```
+
+Documentation updated:
+
+```text
+docs/wt_lewm_v2_5_1_shared_responsibility_implement.md
+```
+
+## 2026-05-06 v2.5.1 next-only stop-gradient epoch 1 monitor
+
+Run:
+
+```text
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v251-nextonly-stopgrad-bs128-p14-vit12-pusht-wandb
+
+Local log:
+/workspace/stable_worldmodel/wt-v251-nextonly-stopgrad-bs128-p14-vit12-pusht-wandb.log
+
+Checkpoint:
+/workspace/stable_worldmodel/wt-v251-nextonly-stopgrad-bs128-p14-vit12-pusht-wandb/wt_lewm_v2_5_1_shared_resp_nextonly_p14_vit12_pusht_epoch_1_object.ckpt
+```
+
+Epoch 1 completed validation at `global_step=27866`. The run was stopped after
+checkpointing, before allowing epoch 2 to continue.
+
+SIGReg scope in this run:
+
+```text
+global_weight = 0.09
+spatial_weight = 0.01
+patch_target_weight = 0.0
+patch_recon_weight = 0.0
+patch_stat_weight = 0.0
+joint_weight = 0.0
+```
+
+So SIGReg backpropagates only through the global token and spatial/token
+representations. Patch targets are not SIGReg-regularized.
+
+Validation summary:
+
+```text
+validate/loss_epoch = 5.8952
+validate/sigreg_loss_epoch = 5.8538
+validate/sigreg_loss_fraction_metric_epoch = 0.9930
+validate/sig_global_weighted_loss_epoch = 5.1437
+validate/sig_spatial_weighted_loss_epoch = 0.7100
+validate/sig_patch_target_weighted_loss_epoch = 0.0
+validate/patch_next_loss_epoch = 0.0571
+validate/patch_local_loss_epoch = 0.0154
+validate/nonfinite_any_loss_metric_epoch = 0.0
+```
+
+Token/feature health:
+
+```text
+validate/effective_token_count_metric_epoch = 6.7191
+validate/dead_token_rate_metric_epoch = 0.1250
+validate/dominant_token_rate_metric_epoch = 0.0
+validate/slot_area_min_metric_epoch = 0.00342
+validate/slot_area_max_metric_epoch = 0.24336
+validate/assignment_pmax_mean_metric_epoch = 0.64475
+validate/assignment_entropy_metric_epoch = 0.87262
+validate/spatial_content_token_cosine_offdiag_mean_metric_epoch = 0.82422
+validate/spatial_token_cosine_offdiag_mean_metric_epoch = -0.13574
+validate/target_global_variance_metric_epoch = 4.30e-07
+validate/target_spatial_variance_metric_epoch = 0.79312
+validate/target_patch_variance_per_dim_mean_metric_epoch = 0.00384
+```
+
+Interpretation:
+
+```text
+1. Batch size 128 is viable after the structural memory fix.
+2. The shared-responsibility tokenizer did not collapse to only one or two live
+   tokens, but one token is effectively weak/dead.
+3. The global token collapsed very strongly: target_global_variance is about
+   4e-7, and global SIGReg dominates almost the entire loss.
+4. The validation visualizations show target/EMA patch PCA still preserves object
+   structure, while predicted and teacher-forced reconstructions look like smooth
+   spatial templates. This points to a token-to-decoder/predictor usage failure,
+   not a patch target SIGReg failure.
+```
+
+Decision:
+
+```text
+Do not continue this exact run. The next simple change should remove the global
+token from the training objective/state, or make it diagnostic only, so the model
+is forced to carry predictive information through attributable spatial tokens.
+```
+
+## 2026-05-06 v2.5.2 no-global local-anchor epoch 1 monitor
+
+Run:
+
+```text
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v252-no-global-local-anchor-bs128-p14-vit12-pusht-wandb
+
+Local log:
+/workspace/stable_worldmodel/wt-v252-no-global-local-anchor-bs128-p14-vit12-pusht-wandb.log
+
+Checkpoint:
+/workspace/stable_worldmodel/wt-v252-no-global-local-anchor-bs128-p14-vit12-pusht-wandb/wt_lewm_v2_5_2_no_global_local_anchor_p14_vit12_pusht_epoch_1_object.ckpt
+
+Implementation note:
+docs/wt_lewm_v2_5_2_no_global_local_anchor_implement.md
+```
+
+Epoch 1 completed validation at `global_step=27866`. The run was stopped after
+the epoch 1 checkpoint was saved and before continuing epoch 2.
+
+Main v2.5.2 changes:
+
+```text
+1. Global token is removed from prediction, patch reconstruction, and SIGReg
+   backpropagation.
+2. The predictor operates only on attributable spatial tokens.
+3. Decoder uses shared responsibility from the tokenizer assignment; global
+   context is disabled.
+4. Patch SIGReg stays off. SIGReg trains only spatial/token representations.
+```
+
+Validation summary:
+
+```text
+validate/loss_epoch = 0.40155
+validate/structured_pred_loss_epoch = 0.05577
+validate/patch_next_loss_epoch = 0.21138
+validate/patch_local_loss_epoch = 0.00883
+validate/sigreg_loss_epoch = 0.29231
+validate/nonfinite_any_loss_metric_epoch = 0.0
+validate/skip_optimizer_step_metric_epoch = 0.0
+```
+
+Token and assignment health:
+
+```text
+validate/effective_token_count_metric_epoch = 4.66658
+validate/dead_token_rate_metric_epoch = 0.00764
+validate/dominant_token_rate_metric_epoch = 0.0
+validate/slot_area_min_metric_epoch = 0.00975
+validate/slot_area_max_metric_epoch = 0.45209
+validate/slot_area_std_metric_epoch = 0.13690
+validate/spatial_pmax_mean_metric_epoch = 0.78243
+validate/spatial_entropy_mean_metric_epoch = 0.61113
+validate/spatial_token_cosine_offdiag_mean_metric_epoch = -0.12061
+validate/spatial_content_token_cosine_offdiag_mean_metric_epoch = 0.63200
+```
+
+Feature and prediction health:
+
+```text
+validate/target_spatial_variance_metric_epoch = 0.84493
+validate/target_patch_variance_per_dim_mean_metric_epoch = 0.09119
+validate/pred_spatial_variance_ratio_metric_epoch = 0.99283
+validate/pred_next_patch_recon_variance_per_dim_mean_metric_epoch = 0.08196
+validate/patch_next_patch_err_mse_metric_epoch = 0.34323
+```
+
+Decoder shortcut validation:
+
+```text
+validate/decoder_shortcut_zero_margin_metric_epoch = 1.32310
+validate/decoder_shortcut_pos_margin_metric_epoch = 1.32310
+validate/decoder_shortcut_shuffle_margin_metric_epoch = 0.00579
+```
+
+Interpretation:
+
+```text
+1. v2.5.2 fixed the v2.5.1 global-token failure. Global SIGReg is no longer
+   dominating because global is not trained in this variant.
+2. There is no numerical failure: no NaN, no skipped optimizer steps, and no
+   two-token collapse.
+3. The tokenizer still has a usage imbalance: effective token count is about
+   4.7 out of 8, slot_area_max is slightly above 0.45, and slot_area_min is below
+   0.01. The watcher correctly marked this as critical.
+4. Visual inspection shows assignment/decoder masks are now shared and aligned,
+   but the learned tokens mostly partition the image into anchor-like spatial
+   regions rather than object-centric concepts.
+5. The decoder remains too insensitive to token content: the slot-shuffle margin
+   is only 0.0058, and the shuffle visualization is nearly identical to normal
+   reconstruction. So shared responsibility fixed mask choice, but not content
+   attribution.
+```
+
+Decision:
+
+```text
+Do not continue this exact run. The next improvement should keep the no-global
+setup, but make reconstruction depend on token content rather than only on
+assignment/position. The simplest next direction is to add a lightweight
+content-dependent per-token basis or residual head and give the decoder a
+nonzero shuffle penalty, while also strengthening occupancy balance enough to
+keep effective tokens above about 5.5.
+```
+
+## 2026-05-06 v2.5.3 content-bound decoder started
+
+Implementation:
+
+```text
+Config:
+config/train/wt_lewm_v2_5_3.yaml
+
+Architecture note:
+docs/wt_lewm_v2_5_3_content_decoder_implement.md
+```
+
+Code change:
+
+```text
+module.py AttributionDecoder now adds a lightweight per-token content residual:
+proposal_{k,i} = contrib_head(S_k + pos_i) + alpha * content_residual_head(S_k)
+
+content_residual_head = LayerNorm(D) -> Linear(D, D)
+alpha init = 0.5, trainable
+```
+
+Training constraint:
+
+```yaml
+loss.decoder_shortcut:
+  weight: 0.5
+  margin: 0.05
+  train_every_n_steps: 20
+  eval: True
+```
+
+The effective-token target is intentionally unchanged from v2.5.2. We accept
+about 4-5 effective tokens for now and focus on forcing decoder content usage.
+
+Smoke test:
+
+```text
+batch_size = 128
+limit_train_batches = 2
+status = passed
+all tracked parameters received gradients on first backward
+reserved GPU memory after smoke checkpoint ~= 27.24 GB
+```
+
+Run:
+
+```text
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v253-content-decoder-bs128-p14-vit12-pusht-wandb
+
+Local log:
+/workspace/stable_worldmodel/wt-v253-content-decoder-bs128-p14-vit12-pusht-wandb.log
+
+tmux:
+wt_v253_train
+```
+
+Early training check:
+
+```text
+global_step=100  step_time=0.394s  loss=13.9351 structured=0.2826 sigreg=6.031 local=7.594
+global_step=300  step_time=0.406s  loss=12.2890 structured=0.2352 sigreg=5.281 local=6.745
+global_step=600  step_time=0.395s  loss=10.1251 structured=0.1206 sigreg=5.281 local=4.696
+GPU memory in formal run ~= 26.8 GB
+nonfinite metrics at initial validation = 0
+```
+
+The run is active and numerically healthy at startup.
+
+## 2026-05-06 v2.5.3 content-bound decoder stopped during epoch 1
+
+Status:
+
+```text
+Stopped before epoch 1 validation.
+Reason: watcher detected predicted spatial token variance collapse.
+Train tmux session wt_v253_train stopped.
+Watcher tmux session wt_v253_watch stopped.
+```
+
+Last watcher snapshot:
+
+```text
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v253-content-decoder-bs128-p14-vit12-pusht-wandb
+
+Local log:
+/workspace/stable_worldmodel/wt-v253-content-decoder-bs128-p14-vit12-pusht-wandb.log
+
+watcher step ~= 9.9k
+console global_step ~= 10.4k
+loss = 1.3829
+structured = 0.8747
+sigreg = 0.4453
+patch_next = 1.2176
+pred_spatial_variance_ratio = 0.0068
+target_spatial_variance = 0.9216
+target_patch_variance = 0.1590
+nonfinite = 0
+```
+
+Tokenizer/assignment state was still acceptable:
+
+```text
+effective_tokens = 5.9250
+dead_rate = 0.0000
+dominant_rate = 0.0000
+area_min = 0.0180
+area_max = 0.3553
+assignment_pmax_mean = 0.7509
+assignment_entropy = 0.6839
+spatial_token_cosine_offdiag_mean = -0.1221
+spatial_content_token_cosine_offdiag_mean = 0.8477
+```
+
+Decoder shortcut/content-usage signal improved:
+
+```text
+decoder_shortcut_shuffle_margin = 0.0546
+decoder_shortcut_zero_margin ~= 1515
+decoder_shortcut_pos_margin ~= 1515
+```
+
+Interpretation:
+
+```text
+The content residual and nonzero shuffle constraint did make the decoder more
+token-content-sensitive. The failure moved from "decoder ignores token content"
+to "predicted spatial tokens lose variance and patch_next rises sharply".
+
+This is not a NaN failure and not a token-count collapse. It is a dynamics /
+predicted-token collapse. Continuing to epoch 1 validation would mostly waste
+compute because the watcher already saw pred_spatial_variance_ratio far below
+the 0.1 critical threshold.
+```
+
+Decision:
+
+```text
+Do not continue v2.5.3 as-is.
+
+For the next attempt, keep the shared-responsibility decoder idea, but make the
+decoder content-usage constraint less able to reshape the representation used by
+the predictor. A clean next change is to compute the shuffle/content shortcut
+with detached spatial tokens so the pressure trains the decoder to use content
+without pulling the tokenizer/predictor state into a low-variance regime.
+
+Also consider reducing shortcut weight/frequency or the initial content residual
+scale if the detached variant is still unstable.
+```
+
+## 2026-05-06 v2.5.3 detached shortcut inputs implemented
+
+Change:
+
+```text
+The decoder shortcut branch now supports:
+
+loss.decoder_shortcut.detach_inputs: True
+
+When enabled, the normal / zero-token / pos-only / shuffled-token decoder
+passes used by decoder_shortcut_loss receive detached global tokens, detached
+spatial tokens, and detached assignment masks.
+```
+
+Code:
+
+```text
+train.py: decoder_shortcut block in the v2.5 attributable loss
+config/train/wt_lewm_v2_5_3.yaml
+docs/wt_lewm_v2_5_3_content_decoder_implement.md
+scripts/watch_v25_balanced_epoch1.py
+```
+
+Purpose:
+
+```text
+Keep the shuffle/content anti-shortcut signal, but make it mostly train the
+attribution decoder. This avoids directly pulling the tokenizer, patch adaptor,
+or predictor state through the shortcut objective, which was the likely cause
+of the v2.5.3 predicted-spatial variance collapse.
+```
+
+Smoke test:
+
+```text
+Command:
+wt_lewm_v2_5_3, batch_size=4, limit_train_batches=2,
+loss.decoder_shortcut.train_every_n_steps=1
+
+Status:
+passed
+
+Notes:
+py_compile passed for train.py, module.py, jepa.py, scripts/watch_v25_balanced_epoch1.py.
+The smoke run reached first backward; all tracked parameters received gradients.
+Two training batches completed without runtime or nonfinite failure.
+```
+
+## 2026-05-06 v2.5.3 detached shortcut formal run started
+
+Run:
+
+```text
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v253-detached-shortcut-bs128-p14-vit12-pusht-wandb
+
+Local log:
+/workspace/stable_worldmodel/wt-v253-detached-shortcut-bs128-p14-vit12-pusht-wandb.log
+
+Watcher status:
+/workspace/stable_worldmodel/wt-v253-detached-shortcut-bs128-p14-vit12-pusht-wandb/V253D_WATCHER_STATUS.md
+
+tmux:
+wt_v253d_train
+wt_v253d_watch
+```
+
+Startup:
+
+```text
+first backward: all tracked parameters received gradients
+GPU memory ~= 27.8 GB
+global_step=100 step_time=0.405s loss=13.4244 structured=0.2558 sigreg=5.906 local=7.235
+global_step=200 step_time=0.402s loss=12.4611 structured=0.2354 sigreg=5.406 local=6.792
+```
+
+Monitoring plan:
+
+```text
+Watch epoch 1 for nonfinite loss, token-count collapse, area collapse,
+pred_spatial_variance_ratio collapse, patch_next blow-up, and whether detached
+shortcut keeps shuffle/content pressure without destabilizing predicted tokens.
+```
+
+Interruption:
+
+```text
+The automated monitor stopped this run before epoch 1 completed when
+pred_spatial_variance_ratio reached 0.0499 at watcher step ~= 9300.
+
+User then requested not to stop automatically and to observe manually.
+No mid-epoch checkpoint existed in the run directory, so the exact step could
+not be resumed.
+```
+
+Restart for manual observation:
+
+```text
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v253-detached-shortcut-bs128-p14-vit12-pusht-observe-wandb
+
+Local log:
+/workspace/stable_worldmodel/wt-v253-detached-shortcut-bs128-p14-vit12-pusht-observe-wandb.log
+
+tmux:
+wt_v253d_observe
+
+Watcher:
+none. Do not auto-stop this run.
+```
+
+## 2026-05-06 v2.5.3 rerun after manual-stop request
+
+Stopped:
+
+```text
+tmux session stopped:
+wt_v253d_observe
+```
+
+New run:
+
+```text
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v253-detached-shortcut-bs128-p14-vit12-pusht-rerun-wandb
+
+Local log:
+/workspace/stable_worldmodel/wt-v253-detached-shortcut-bs128-p14-vit12-pusht-rerun-wandb.log
+
+tmux:
+wt_v253d_rerun
+
+Watcher:
+none. Do not auto-stop this run.
+```
+
+Startup note:
+
+```text
+first backward completed
+all tracked parameters received gradients
+initial grad_norm was high: 926.711
+```
+
+## 2026-05-06 v2.5.4 residual patch dynamics
+
+Implemented v2.5.4 to avoid asking eight attributable tokens to regenerate the
+entire dense patch feature map. The decoder now predicts a token-conditioned
+residual on top of the current EMA patch basis:
+
+```text
+P_hat_{t+1} = P*_t + Delta(P*_t, A_{t+1}, S_hat_{t+1}, pos)
+```
+
+Files:
+
+```text
+module.py: PatchResidualAttributionDecoder
+jepa.py: AttributableWTJEPA.decode_tokens(current_patches=...)
+train.py: v2.5 branch passes current_for_delta into the residual decoder
+config/train/wt_lewm_v2_5_4.yaml
+docs/wt_lewm_v2_5_4_residual_patch_dynamics_implement.md
+```
+
+Smoke test passed:
+
+```text
+config: config/train/wt_lewm_v2_5_4.yaml
+batch_size=4
+limit_train_batches=2
+limit_val_batches=1
+validation panels saved to /workspace/stable_worldmodel/wt-v254-smoke/visualizations
+```
+
+Started formal run:
+
+```text
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v254-residual-patch-dynamics-bs128-p14-vit12-pusht-wandb
+
+Local log:
+/workspace/stable_worldmodel/wt-v254-residual-patch-dynamics-bs128-p14-vit12-pusht-wandb.log
+
+tmux:
+wt_v254_train
+
+Watcher:
+wt_v254_watch
+/workspace/stable_worldmodel/wt-v254-residual-patch-dynamics-bs128-p14-vit12-pusht-wandb/V254_WATCHER_STATUS.md
+```
+
+Early monitor:
+
+```text
+global_step ~= 1700
+nonfinite_any_loss_metric = 0
+step_time ~= 0.37-0.38s at batch_size=128
+GPU memory ~= 17.7 GB
+sigreg weighted loss fell from ~21 to ~2.6
+pred_spatial_variance_ratio ~= 1.0
+target_spatial_variance rose to ~0.9
+effective_token_count ~= 6.7
+slot_area_min ~= 0.012, warning but not a hard token-count collapse
+spatial token cosine mean moved from ~0.99 to near 0
+spatial content token cosine remains high (~0.99), still a risk to watch
+```
+
+## 2026-05-07 v2.5.4 stage 2 from epoch 6
+
+Stopped the original v2.5.4 run after epoch 6 had been saved and the process
+had entered epoch 7. The first six epochs are treated as stage 1.
+
+Stage 2 starts from the epoch 6 model object checkpoint while intentionally
+resetting optimizer and LR scheduler state:
+
+```text
+source checkpoint:
+/workspace/stable_worldmodel/wt-v254-residual-patch-dynamics-bs128-p14-vit12-pusht-wandb/wt_lewm_v2_5_4_residual_patch_dynamics_p14_vit12_pusht_epoch_6_object.ckpt
+
+config:
+config/train/wt_lewm_v2_5_4_stage2.yaml
+
+code support:
+train.py wm.init_model_object_ckpt
+```
+
+Stage 2 loss weights:
+
+```yaml
+loss:
+  sigreg:
+    spatial_weight: 0.05
+  patch_next:
+    weight: 1.5
+  spatial_next:
+    weight: 0.25
+```
+
+Smoke test:
+
+```text
+strict load: all keys matched
+2 train batches + 1 val batch completed
+fresh optimizer/scheduler confirmed
+```
+
+Formal run:
+
+```text
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v254-stage2-e6-sig005-pnext15-wandb
+
+Local log:
+/workspace/stable_worldmodel/wt-v254-stage2-e6-sig005-pnext15-wandb.log
+
+tmux:
+wt_v254_stage2
+```
+
+Startup signal:
+
+```text
+CALLING trainer.fit with ckpt_path=None
+[init] loaded model object checkpoint: <All keys matched successfully>
+[train] epoch=1/4 start global_step=0
+global_step=100 lr=8.977e-06 step_time=0.380s loss=1.858 structured=0.160 sigreg=1.672
+```
+
+Follow-up: stopped the `spatial_weight=0.05` stage2 run before any epoch
+checkpoint because the weighted SIGReg term dominated too strongly. Also tried
+`spatial_weight=0.006` briefly, then stopped it before checkpointing.
+
+Restarted stage2 from the same epoch 6 object checkpoint with:
+
+```yaml
+loss:
+  sigreg:
+    spatial_weight: 0.01
+  patch_next:
+    weight: 1.5
+  spatial_next:
+    weight: 0.25
+```
+
+Formal run:
+
+```text
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v254-stage2-e6-sig001-pnext15-wandb
+
+Local log:
+/workspace/stable_worldmodel/wt-v254-stage2-e6-sig001-pnext15-wandb.log
+
+tmux:
+wt_v254_stage2
+```
+
+Startup signal:
+
+```text
+[init] loaded model object checkpoint: <All keys matched successfully>
+CALLING trainer.fit with ckpt_path=None
+validate/sig_spatial_loss = 55.0
+validate/sig_spatial_weighted_loss = 0.5508
+global_step=100 loss=0.5269 structured=0.1601 sigreg=0.3379 lr=8.977e-06
+```
+
+2026-05-07 follow-up: the `sig001` stage2 run with inherited optimizer
+settings (`lr=5e-5`, `decoder_lr=1e-4`, logged lr around `9e-5`) did not
+show useful early fine-tune descent. Rolling train-step windows through about
+`global_step=20k` were effectively flat/noisy: `structured` moved from about
+`0.173` early to `0.179-0.183` later, and there was one local-loss spike
+(`local=0.333`, `grad_norm=38.5`). The run was stopped before epoch 1
+validation.
+
+Restarted from the same epoch 6 object checkpoint with lower LR and unchanged
+`sigreg.spatial_weight=0.01`. `patch_local.weight` was reduced from `5.0` to
+`1.0` to remove the observed local-loss spike source:
+
+```yaml
+optimizer:
+  lr: 1.5e-5
+  decoder_lr: 2e-5
+
+loss:
+  patch_local:
+    weight: 1.0
+  sigreg:
+    spatial_weight: 0.01
+  patch_next:
+    weight: 1.5
+  spatial_next:
+    weight: 0.25
+```
+
+Two short LR probes were stopped before checkpointing:
+
+```text
+wt-v254-stage2-e6-low-lr-sig001-pnext15-wandb
+  lr=2e-5, decoder_lr=3e-5
+  early structured drifted up from ~0.16-0.17 toward ~0.18-0.19
+
+wt-v254-stage2-e6-lr1e5-dec15e6-sig001-pnext15-wandb
+  lr=1e-5, decoder_lr=1.5e-5
+  more conservative, but no clear descent by ~global_step=3100
+```
+
+Current run kept for epoch 1 validation:
+
+```text
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v254-stage2-e6-lr15e5-dec2e5-sig001-pnext15-wandb
+
+Local log:
+/workspace/stable_worldmodel/wt-v254-stage2-e6-lr15e5-dec2e5-sig001-pnext15-wandb.log
+
+tmux:
+wt_v254_stage2_lr15e5
+```
+
+Early signal through about `global_step=4600`: training is numerically stable,
+`patch_local` stays low (`~0.003-0.006`) and gradients stay modest, but
+`structured` still does not show a real downward trend. Decision: stop
+frequent LR restarts and let this middle-LR run reach full epoch 1 validation
+before making the next decision.
+
+2026-05-07 dynamics-stage2 restart: changed stage 2 into predictor/token
+dynamics fine-tune from the stage 1 epoch 6 object checkpoint. The key fix is
+that the spatial target coordinate system is now fixed instead of being
+implicitly reset by the new trainer global step:
+
+```yaml
+wm:
+  init_model_object_ckpt: /workspace/stable_worldmodel/wt-v254-residual-patch-dynamics-bs128-p14-vit12-pusht-wandb/wt_lewm_v2_5_4_residual_patch_dynamics_p14_vit12_pusht_epoch_6_object.ckpt
+  freeze_dynamics_target: true
+  freeze_modules:
+    - encoder
+    - adaptor
+    - ema_adaptor
+    - tokenizer
+    - patch_local_head
+  fixed_tokenizer_global_step: 50000
+  patch_target:
+    update: false
+
+loss:
+  spatial_next:
+    weight: 1.0
+  patch_next:
+    weight: 0.5
+  patch_local:
+    weight: 0.0
+  sigreg:
+    spatial_weight: 0.01
+```
+
+Run:
+
+```text
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v254-stage2-dynft-e6-spatial1-pnext05-wandb
+
+Local log:
+/workspace/stable_worldmodel/wt-v254-stage2-dynft-e6-spatial1-pnext05-wandb.log
+
+tmux:
+wt_v254_stage2_dynft
+```
+
+Startup check: checkpoint loaded with all keys matched; frozen modules left
+`1.318M/7.526M` parameters trainable. Sanity validation before training:
+`spatial_next_loss=0.142`, `spatial_next_cosine=0.922`,
+`target_spatial_variance=0.911`, `spatial_dead_token_rate=0`,
+`spatial_area_min=0.0127`, `spatial_area_max=0.437`. Early train speed after
+freezing is about `0.11s/step` at batch size 128.
+
+Epoch 1 validation completed at `global_step=13933`; training continued into
+epoch 2. Result:
+
+```text
+validate/loss_epoch                 = 0.52845
+validate/structured_pred_loss_epoch = 0.15770
+validate/spatial_next_loss_epoch    = 0.11356
+validate/spatial_next_cosine_epoch  = 0.93704
+validate/patch_next_loss_epoch      = 0.08826
+validate/pred_spatial_variance_ratio_epoch = 0.79574
+validate/target_spatial_variance_epoch     = 0.91050
+validate/effective_token_count_epoch = 4.827
+validate/spatial_dead_token_rate_epoch = 0.0
+validate/spatial_area_min_epoch = 0.0127
+validate/spatial_area_max_epoch = 0.4363
+validate/nonfinite_any_loss_epoch = 0.0
+```
+
+Comparison to pre-train sanity validation in the same run: `spatial_next_loss`
+improved from `0.14205` to `0.11356`, `spatial_next_cosine` from `0.9219` to
+`0.9370`, and `pred_spatial_variance_ratio` from `0.738` to `0.796`. Compared
+with the earlier moving-target stage2 final (`spatial_next_loss ~= 0.218`,
+`spatial_next_cosine ~= 0.876`, `pred_spatial_variance_ratio ~= 0.654`), this
+is a clear improvement. Visuals show no token-collapse failure: assignments
+and decoder masks remain aligned and all tokens remain active enough for
+`effective_token_count ~= 4.8`. Prediction PCA closely matches target PCA, but
+the predicted delta map is still broad/smooth, so dynamics is improved rather
+than solved.
+
+2026-05-07 v2.5.5 patch target health implementation: added a lightweight
+target-patch anti-collapse constraint without re-enabling direct patch SIGReg.
+The new objective keeps SIGReg on global/spatial tokens, while patch target
+health acts on the online patch residual:
+
+```yaml
+loss:
+  patch_target_health:
+    enabled: true
+    residual_sig_weight: 0.005
+    spatial_var_weight: 0.05
+    dim_var_weight: 0.05
+    local_weight: 5.0
+    spatial_std_floor: 0.25
+    dim_std_floor: 0.05
+    num_patches: 16
+  sigreg:
+    patch_target_weight: 0.0
+    patch_recon_weight: 0.0
+    patch_stat_weight: 0.0
+```
+
+Implementation notes:
+
+```text
+config: config/train/wt_lewm_v2_5_5.yaml
+doc:    docs/wt_lewm_v2_5_5_patch_target_health_implement.md
+code:   train.py::_patch_target_health_loss
+```
+
+Smoke test passed with batch size 8, two train batches and one validation
+batch. It verified forward/backward, validation, compact metrics, checkpoint
+save, and no non-finite loss. The formal run will monitor whether target patch
+features remain non-constant while token usage and dynamics stay healthy.
+
+Formal v2.5.5 run started:
+
+```text
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v255-patch-target-health-bs128-p14-vit12-pusht-wandb
+
+tmux:
+wt_v255_train
+
+Local log:
+/workspace/stable_worldmodel/wt-v255-patch-target-health-bs128-p14-vit12-pusht-wandb.log
+```
+
+Epoch 1 completed at `global_step=27866` and the run continued into epoch 2.
+Checkpoint and visualizations were saved:
+
+```text
+/workspace/stable_worldmodel/wt-v255-patch-target-health-bs128-p14-vit12-pusht-wandb/wt_lewm_v2_5_5_patch_target_health_p14_vit12_pusht_epoch_1_object.ckpt
+/workspace/stable_worldmodel/wt-v255-patch-target-health-bs128-p14-vit12-pusht-wandb/visualizations/epoch_1_step_27866_batch_0_sample_0_prediction.png
+/workspace/stable_worldmodel/wt-v255-patch-target-health-bs128-p14-vit12-pusht-wandb/visualizations/epoch_1_step_27866_batch_0_sample_0_teacher_forced_next.png
+/workspace/stable_worldmodel/wt-v255-patch-target-health-bs128-p14-vit12-pusht-wandb/visualizations/epoch_1_step_27866_batch_0_sample_0_feature_sanity.png
+/workspace/stable_worldmodel/wt-v255-patch-target-health-bs128-p14-vit12-pusht-wandb/visualizations/epoch_1_step_27866_batch_0_sample_0_slot_identity.png
+```
+
+Epoch 1 result:
+
+```text
+validate/loss_epoch = 0.66798
+validate/structured_pred_loss_epoch = 0.31867
+validate/patch_next_loss_epoch = 0.26208
+validate/spatial_next_loss_epoch = 0.22639
+validate/effective_token_count_metric_epoch = 6.773
+validate/spatial_dead_token_rate_metric_epoch = 0.0221
+validate/target_patch_near_constant_metric_epoch = 0.0
+validate/target_patch_variance_per_dim_mean_metric_epoch = 1.0618
+validate/target_patch_variance_per_dim_min_metric_epoch = 0.2773
+validate/target_patch_cosine_offdiag_mean_metric_epoch = 0.0177
+validate/nonfinite_any_loss_metric_epoch = 0.0
+```
+
+Interpretation: v2.5.5 did not reproduce the v2.5.3 target-patch collapse.
+The pre-train sanity validation had `target_patch_variance_per_dim_mean=0.031`
+and cosine offdiag `0.971`; after epoch 1 these moved to variance mean `1.062`
+and cosine offdiag `0.018`, meaning the patch targets became diverse rather
+than near-constant. Token usage is acceptable (`effective_token_count=6.77`,
+dead token rate about `2.2%`). Training compact metrics also show the new
+health loss falling from about `11.5` early to about `0.3-0.4` at the end of
+epoch 1, while SIGReg fell from about `22` to `0.3-0.4`.
+
+2026-05-08 v2.5.5 epoch 4 evaluation:
+
+```text
+visualization:
+/workspace/stable_worldmodel/wt-v255-patch-target-health-bs128-p14-vit12-pusht-wandb/visualizations/epoch_4_step_111464_batch_0_sample_0_teacher_forced_next.png
+/workspace/stable_worldmodel/wt-v255-patch-target-health-bs128-p14-vit12-pusht-wandb/visualizations/epoch_4_step_111464_batch_0_sample_0_prediction.png
+/workspace/stable_worldmodel/wt-v255-patch-target-health-bs128-p14-vit12-pusht-wandb/visualizations/epoch_4_step_111464_batch_0_sample_0_slot_identity.png
+
+validate/loss_epoch = 0.60814
+validate/structured_pred_loss_epoch = 0.52082
+validate/patch_next_loss_epoch = 0.42597
+validate/spatial_next_loss_epoch = 0.37938
+validate/effective_token_count_metric_epoch = 7.501
+validate/spatial_dead_token_rate_metric_epoch = 0.0
+validate/target_patch_near_constant_metric_epoch = 0.0
+validate/target_patch_variance_per_dim_mean_metric_epoch = 1.1187
+validate/target_patch_variance_per_dim_min_metric_epoch = 0.7751
+validate/target_patch_cosine_offdiag_mean_metric_epoch = 0.0020
+validate/nonfinite_any_loss_metric_epoch = 0.0
+```
+
+Conclusion: the current v2.5.5 model is not collapsed. Patch targets remain
+high-variance and non-constant, and token usage is healthy. The teacher-forced
+and predicted PCA panels are visually close to the target PCA, but the
+remaining errors are concentrated around local object/contact regions. The
+main weakness is now a dynamics plateau: `patch_next_loss` and
+`spatial_next_loss` rose after epoch 1 and then only improved slightly from
+epoch 2 to epoch 4. This points to predictor/dynamics capacity or weighting as
+the next bottleneck, not target-feature collapse.
+
+2026-05-08 v2.5.5 epoch 5 target PCA concern:
+
+```text
+validate/loss_epoch = 0.58172
+validate/structured_pred_loss_epoch = 0.50607
+validate/patch_next_loss_epoch = 0.41281
+validate/spatial_next_loss_epoch = 0.37305
+validate/effective_token_count_metric_epoch = 7.571
+validate/spatial_dead_token_rate_metric_epoch = 0.0
+validate/target_patch_near_constant_metric_epoch = 0.0
+validate/target_patch_variance_per_dim_mean_metric_epoch = 1.1328
+validate/target_patch_variance_per_dim_min_metric_epoch = 0.7953
+validate/target_patch_cosine_offdiag_mean_metric_epoch = 0.0025
+```
+
+The epoch 5 target PCA is visually worse than the epoch 4 target PCA: it is
+high-variance and non-collapsed, but more texture-like/noisy and less clearly
+object-aligned. This suggests the patch target health objective solved the
+anti-collapse problem but may now over-emphasize decorrelation/variance without
+enough local semantic or spatial smoothness. The remaining dynamics plateau is
+therefore partly a target-coordinate problem: the predictor is being asked to
+forecast a healthy but visually noisy patch-feature basis.
+
+2026-05-08 v2.5.6 edge-smooth patch target run: changed patch target health to
+a bounded and edge-aware objective:
+
+```yaml
+loss:
+  patch_target_health:
+    residual_sig_weight: 0.001
+    spatial_var_weight: 0.03
+    dim_var_weight: 0.03
+    local_weight: 5.0
+    edge_smooth_weight: 0.02
+    spatial_std_floor: 0.20
+    spatial_std_ceil: 0.65
+    dim_std_floor: 0.04
+    dim_std_ceil: 1.25
+    smooth_rgb_sigma: 0.15
+    smooth_edge_strength: 1.0
+```
+
+Implementation:
+
+```text
+config: config/train/wt_lewm_v2_5_6.yaml
+doc:    docs/wt_lewm_v2_5_6_edge_smooth_patch_target_implement.md
+code:   train.py::_patch_target_health_loss
+```
+
+Smoke test passed with two train batches and one validation batch. Formal run:
+
+```text
+W&B:
+https://wandb.ai/edward20121127/lewm/runs/wt-v256-edge-smooth-patch-target-bs128-p14-vit12-pusht-wandb
+
+tmux:
+wt_v256_train
+
+Local log:
+/workspace/stable_worldmodel/wt-v256-edge-smooth-patch-target-bs128-p14-vit12-pusht-wandb.log
+```
+
+Epoch 1 monitoring criteria: target patch should stay non-constant, but target
+PCA should be less noisy than v2.5.5 epoch 5; token usage should remain healthy;
+`patch_next_loss` and `spatial_next_loss` should not regress sharply.
+
+v2.5.6 epoch 1 completed at `global_step=27866` and training continued into
+epoch 2.
+
+```text
+checkpoint:
+/workspace/stable_worldmodel/wt-v256-edge-smooth-patch-target-bs128-p14-vit12-pusht-wandb/wt_lewm_v2_5_6_edge_smooth_patch_target_p14_vit12_pusht_epoch_1_object.ckpt
+
+visualizations:
+/workspace/stable_worldmodel/wt-v256-edge-smooth-patch-target-bs128-p14-vit12-pusht-wandb/visualizations/epoch_1_step_27866_batch_0_sample_0_teacher_forced_next.png
+/workspace/stable_worldmodel/wt-v256-edge-smooth-patch-target-bs128-p14-vit12-pusht-wandb/visualizations/epoch_1_step_27866_batch_0_sample_0_prediction.png
+/workspace/stable_worldmodel/wt-v256-edge-smooth-patch-target-bs128-p14-vit12-pusht-wandb/visualizations/epoch_1_step_27866_batch_0_sample_0_feature_sanity.png
+/workspace/stable_worldmodel/wt-v256-edge-smooth-patch-target-bs128-p14-vit12-pusht-wandb/visualizations/epoch_1_step_27866_batch_0_sample_0_slot_identity.png
+```
+
+Metrics:
+
+```text
+validate/loss_epoch = 0.93021
+validate/structured_pred_loss_epoch = 0.34462
+validate/patch_next_loss_epoch = 0.29272
+validate/spatial_next_loss_epoch = 0.20759
+validate/effective_token_count_metric_epoch = 5.869
+validate/spatial_dead_token_rate_metric_epoch = 0.0
+validate/target_patch_near_constant_metric_epoch = 0.0
+validate/target_patch_variance_per_dim_mean_metric_epoch = 0.9254
+validate/target_patch_variance_per_dim_min_metric_epoch = 0.1028
+validate/target_patch_cosine_offdiag_mean_metric_epoch = 0.1116
+validate/nonfinite_any_loss_metric_epoch = 0.0
+```
+
+Comparison to v2.5.5 epoch 1:
+
+```text
+v2.5.5: patch_next=0.262, spatial_next=0.226, effective_tokens=6.77,
+        target_var_mean=1.062, target_var_min=0.277, target_cos=0.018
+
+v2.5.6: patch_next=0.293, spatial_next=0.208, effective_tokens=5.87,
+        target_var_mean=0.925, target_var_min=0.103, target_cos=0.112
+```
+
+Interpretation: v2.5.6 does what it was designed to test. The target PCA is
+visually much smoother and less checkerboard/noisy than v2.5.5 epoch 5. It is
+not collapsed (`near_constant=0`, variance mean `0.925`), but the target basis
+is less fully decorrelated and token usage is lower than v2.5.5. This looks
+like a better target-coordinate system for planning/dynamics, but it may be
+slightly too conservative on diversity. Continue observing later epochs before
+changing anything.

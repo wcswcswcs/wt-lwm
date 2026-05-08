@@ -1,0 +1,35 @@
+defaults:
+  - wt_lewm_v2_5_4
+  - _self_
+
+output_model_name: wt_lewm_v2_5_4_stage2_dynamics_ft_p14_vit12_pusht
+
+trainer:
+  max_epochs: 4
+
+optimizer:
+  lr: 3e-5
+  decoder_lr: 3e-5
+
+wm:
+  init_model_object_ckpt: /workspace/stable_worldmodel/wt-v254-residual-patch-dynamics-bs128-p14-vit12-pusht-wandb/wt_lewm_v2_5_4_residual_patch_dynamics_p14_vit12_pusht_epoch_6_object.ckpt
+  freeze_dynamics_target: True
+  freeze_modules:
+    - encoder
+    - adaptor
+    - ema_adaptor
+    - tokenizer
+    - patch_local_head
+  fixed_tokenizer_global_step: 50000
+  patch_target:
+    update: False
+
+loss:
+  spatial_next:
+    weight: 1.0
+  patch_next:
+    weight: 0.5
+  patch_local:
+    weight: 0.0
+  sigreg:
+    spatial_weight: 0.01

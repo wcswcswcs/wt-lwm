@@ -2,7 +2,7 @@ defaults:
   - _self_
   - data: pusht
 
-output_model_name: wt_lewm_v2_3_eupe_vitt16_cq_adaptor_frozen5_lora5
+output_model_name: wt_lewm_v2_3_patchfix_stageb_current_ema_vitt16
 subdir: ${hydra:job.id}
 
 num_workers: 6
@@ -14,7 +14,7 @@ encoder_scale: tiny
 dump_object: True
 
 trainer:
-  max_epochs: 10
+  max_epochs: 5
   devices: auto
   accelerator: gpu
   precision: bf16
@@ -53,7 +53,7 @@ eval_visualization:
   ckpt_path: null
 
 loader:
-  batch_size: 64
+  batch_size: 128
   num_workers: ${num_workers}
   persistent_workers: True
   prefetch_factor: 3
@@ -76,6 +76,7 @@ wandb:
 
 wm:
   type: wt_lewm_v2_3_eupe
+  representation: adaptive_slots
   backbone: eupe_vitt16
   eupe_repo: third_party/EUPE
   pretrained: True
@@ -83,7 +84,7 @@ wm:
   freeze_eupe: True
   check_hash: False
   lora:
-    enabled: True
+    enabled: False
     rank: 4
     alpha: 8.0
     dropout: 0.0
@@ -103,6 +104,10 @@ wm:
     concept_init_scale: 1.0
     use_concept_queries: True
     external_init_mix: 0.5
+  patch_target:
+    mode: ema_adaptor
+    ema_tau: 0.996
+    log_every_n_steps: 1000
   history_size: 3
   num_preds: 1
   embed_dim: 192
@@ -110,6 +115,20 @@ wm:
   adaptor_hidden_dim: 512
   num_object_slots: 6
   num_register_slots: 1
+  num_queries: 8
+  qformer:
+    assignment_temperature: 1.0
+    refine_queries: True
+  decoder:
+    type: slot_broadcast
+    depth: 1
+    heads: 6
+    dim_head: 32
+    hidden_dim: 512
+    dropout: 0.0
+    include_global: True
+    global_context_scale: 1.0
+    slot_id_strength: 0.5
   slot_attention_iters: 3
   slot_init_scale: 0.02
   slot_sample_init: False
@@ -138,15 +157,21 @@ predictor:
 
 loss:
   global_next:
-    weight: 1.0
+    weight: 0.0
   slot_next:
-    weight: 0.1
+    weight: 0.0
   slot_chamfer:
     weight: 0.0
   patch_current:
+    weight: 1.0
+  patch_tf_next:
     weight: 0.0
   patch_next:
-    weight: 0.1
+    weight: 0.0
+  raw_patch_current:
+    weight: 0.0
+  raw_patch_next:
+    weight: 0.0
   delta_patch:
     weight: 0.0
   adaptive:
@@ -155,23 +180,25 @@ loss:
     gate_next_weight: 0.0
     dup_cos_rho: 0.5
   slot_budget:
-    weight: 0.001
+    weight: 0.0
     k_min: 2
     k_max: 4
   patch_focal:
+    mode: additive
     alpha_chg: 2.0
     alpha_hard: 1.0
     alpha_rarity: 1.0
     gamma_chg: 1.0
     gamma_hard: 1.0
     gamma_rarity: 1.0
-    w_max: 5.0
+    w_max: 8.0
+    cosine_weight: 0.5
   sigreg:
-    global_weight: 0.0003
-    slot_weight: 0.00003
-    patch_target_weight: 0.00003
-    patch_recon_weight: 0.00001
-    patch_stat_weight: 0.0003
+    global_weight: 0.0
+    slot_weight: 0.0001
+    patch_target_weight: 0.001
+    patch_recon_weight: 0.0001
+    patch_stat_weight: 0.01
     patch_num_patches: 16
     slot_active_threshold: 0.2
     slot_min_active_samples: 32
